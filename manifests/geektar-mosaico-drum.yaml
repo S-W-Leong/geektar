@@ -1,0 +1,56 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: geektar-drum-kick
+  namespace: default
+  labels:
+    app: airguitar
+    role: drum-kick
+  annotations:
+    kube32.io/wasm-base64: "@geektar-mosaico-drum.wasm"
+    kube32.io/wasm-stack: "8Ki"
+    kube32.io/tick-interval: "50ms"
+    kube32.io/core: "0"
+spec:
+  enableServiceLinks: false
+  nodeSelector:
+    kube32.io/board: esp-mosaico
+    geektar.io/role: drum-kick
+  containers:
+    - name: drum
+      image: wasm://inline/geektar-mosaico-drum
+      ports:
+        - name: http
+          containerPort: 7000
+      env:
+        - name: DRUM_PAD
+          value: "kick"
+        - name: IMU_EN
+          value: "1"
+      resources:
+        requests:
+          memory: 64Ki
+          hardware.kube32.io/tft-display: "1"
+          hardware.kube32.io/touch: "1"
+          esp32.io/i2c-bus-0: "1"
+        limits:
+          memory: 64Ki
+      securityContext:
+        capabilities:
+          add: [CHANNEL_IPC, DISPLAY, TOUCH]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: geektar-drum-kick
+  namespace: default
+  annotations:
+    kube32.io/notes: "ESP-Mosaico 480x480 AMOLED touch + BMI270 stomp/knock drum pad (kick)"
+spec:
+  selector:
+    app: airguitar
+    role: drum-kick
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
