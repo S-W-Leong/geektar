@@ -27,7 +27,7 @@ MANIFEST_OUT := build/airguitar.yaml
 JAM_MANIFEST_IN := manifests/jam-band.yaml
 JAM_MANIFEST_OUT := build/jam-band.yaml
 
-all: strum neck synth manifest cam-strum jam-band
+all: strum neck synth manifest cam-strum mosaico-strum jam-band
 
 check-kube32:
 	@test -f "$(KUBE32_ABS)/include/runtime/k32_app_abi.h" || { \
@@ -52,6 +52,13 @@ cam-strum: check-kube32
 		mkdir -p build && \
 		$(MAKE) -C pods/cam-strum KUBE32_ROOT="$(KUBE32_ABS)" OUT="$(BUILD_ABS)/airguitar-cam-strum.wasm" && \
 		$(PYTHON) -c 'import base64,os,sys; src,dst,w=sys.argv[1:4]; s=open(src).read(); b=base64.b64encode(open(w,"rb").read()).decode("ascii"); s=s.replace("\"@airguitar-cam-strum.wasm\"","\""+b+"\""); open(dst,"w").write(s); print(f"inlined {w} ({os.path.getsize(w)} B -> {len(b)} b64) -> {dst}")' manifests/airguitar-cam-strum.yaml build/airguitar-cam-strum.yaml build/airguitar-cam-strum.wasm; \
+	fi
+
+mosaico-strum: check-kube32
+	@if [ -f pods/mosaico-strum/Makefile ]; then \
+		mkdir -p build && \
+		$(MAKE) -C pods/mosaico-strum KUBE32_ROOT="$(KUBE32_ABS)" OUT="$(BUILD_ABS)/airguitar-mosaico-strum.wasm" && \
+		$(PYTHON) -c 'import base64,os,sys; src,dst,w=sys.argv[1:4]; s=open(src).read(); b=base64.b64encode(open(w,"rb").read()).decode("ascii"); s=s.replace("\"@airguitar-mosaico-strum.wasm\"","\""+b+"\""); open(dst,"w").write(s); print(f"inlined {w} ({os.path.getsize(w)} B -> {len(b)} b64) -> {dst}")' manifests/airguitar-mosaico-strum.yaml build/airguitar-mosaico-strum.yaml build/airguitar-mosaico-strum.wasm; \
 	fi
 
 shaker: check-kube32
@@ -85,9 +92,10 @@ clean:
 	$(MAKE) -C pods/neck clean OUT="$(BUILD_ABS)/airguitar-neck.wasm"
 	$(MAKE) -C pods/synth clean OUT="$(BUILD_ABS)/airguitar-synth.wasm"
 	@if [ -f pods/cam-strum/Makefile ]; then $(MAKE) -C pods/cam-strum clean OUT="$(BUILD_ABS)/airguitar-cam-strum.wasm"; fi
+	@if [ -f pods/mosaico-strum/Makefile ]; then $(MAKE) -C pods/mosaico-strum clean OUT="$(BUILD_ABS)/airguitar-mosaico-strum.wasm"; fi
 	$(MAKE) -C pods/shaker clean OUT="$(BUILD_ABS)/geektar-shaker.wasm"
 	@if [ -f pods/keys/Makefile ]; then $(MAKE) -C pods/keys clean OUT="$(BUILD_ABS)/geektar-keys.wasm"; fi
 	@if [ -f pods/drums/Makefile ]; then $(MAKE) -C pods/drums clean OUT="$(BUILD_ABS)/geektar-drums.wasm"; fi
 	rm -rf build
 
-.PHONY: all check-kube32 strum neck synth cam-strum shaker keys drums manifest jam-manifest jam-band clean
+.PHONY: all check-kube32 strum neck synth cam-strum mosaico-strum shaker keys drums manifest jam-manifest jam-band clean

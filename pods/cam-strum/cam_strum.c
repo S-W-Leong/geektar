@@ -507,6 +507,7 @@ static NOINLINE int32_t emit_cam_strum(uint8_t dir, float vy, int64_t det_t_ms,
         dur_ms = (uint32_t)(est + 0.5f);
     }
     msg.press_ms = dur_ms;
+    msg.pluck_mask = 0u;
 
     uint32_t n = ag_encode_strum(g_ev_buf, sizeof(g_ev_buf), &msg);
     int32_t rc = (n > 0u) ? k32_event_emit(AG_TOPIC_STRUM, AG_TOPIC_STRUM_LEN, g_ev_buf, n)
