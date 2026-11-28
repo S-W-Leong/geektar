@@ -1,0 +1,8 @@
+build/
+pods/*/build/
+*.o
+*.wasm
+*.map
+.DS_Store
+__pycache__/
+*.pyc

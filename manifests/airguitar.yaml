@@ -1,0 +1,228 @@
+# kube32 Air Guitar: 3-node distributed instrument cluster
+#
+#   1. airguitar-strum (AtomS3 Lite)   GPIO 41 button + GPIO 35 WS2812C LED
+#                                      First click calibrates neck ref; subsequent clicks strum;
+#                                      long press (>= 1500 ms) recalibrates.
+#   2. airguitar-neck  (ESP-Mosaico)   480x480 AMOLED 6-string fretboard + 5-point touch +
+#                                      rotation-adjusted local-X IMU fret tracking.
+#   3. airguitar-synth (macOS node)    Karplus-Strong 6-string guitar synthesizer playing via
+#                                      macOS CoreAudio speakers (hardware.kube32.io/speaker).
+#
+# Build all 3 pods and render the inline-base64 manifest:
+#   make
+#   kubectl --context kube32 apply -f build/airguitar.yaml
+#   # (Over serial gateway, use `kubectl --context mosaico create -f build/airguitar.yaml`)
+#   kubectl --context kube32 get pods -o wide
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: airguitar-strum
+  namespace: default
+  labels:
+    app: airguitar
+    role: strum
+  annotations:
+    kube32.io/wasm-base64: "@airguitar-strum.wasm"
+    kube32.io/wasm-stack: "2Ki"
+    kube32.io/tick-interval: "50ms"
+spec:
+  enableServiceLinks: false
+  nodeSelector:
+    kube32.io/board: atoms3-lite
+  containers:
+    - name: strum
+      image: wasm://inline/airguitar-strum
+      ports:
+        - name: http
+          containerPort: 7000
+      env:
+        - name: BUTTON_PIN
+          value: "41"
+        - name: LONG_PRESS_MS
+          value: "1500"
+      resources:
+        requests:
+          memory: 4Ki
+          esp32.io/gpio-input-41: "1"
+          hardware.kube32.io/led: "1"
+        limits:
+          memory: 4Ki
+      securityContext:
+        capabilities:
+          add: [CHANNEL_IPC, LED]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: airguitar-strum
+  namespace: default
+spec:
+  selector:
+    app: airguitar
+    role: strum
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: airguitar-neck
+  namespace: default
+  labels:
+    app: airguitar
+    role: neck
+  annotations:
+    kube32.io/wasm-base64: "@airguitar-neck.wasm"
+    kube32.io/event-topics: "airguitar.control,airguitar.strum"
+    kube32.io/tick-interval: "50ms"
+    kube32.io/wasm-stack: "8Ki"
+spec:
+  enableServiceLinks: false
+  nodeSelector:
+    kube32.io/board: esp-mosaico
+  containers:
+    - name: neck
+      image: wasm://inline/airguitar-neck
+      ports:
+        - name: http
+          containerPort: 7000
+      resources:
+        requests:
+          memory: 64Ki
+          hardware.kube32.io/tft-display: "1"
+          hardware.kube32.io/touch: "1"
+          esp32.io/i2c-bus-0: "1"
+        limits:
+          memory: 64Ki
+      securityContext:
+        capabilities:
+          add: [CHANNEL_IPC, DISPLAY, TOUCH]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: airguitar-neck
+  namespace: default
+spec:
+  selector:
+    app: airguitar
+    role: neck
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: airguitar-synth
+  namespace: default
+  labels:
+    app: airguitar
+    role: synth
+  annotations:
+    kube32.io/wasm-base64: "@airguitar-synth.wasm"
+    kube32.io/event-topics: "airguitar.control,airguitar.state,airguitar.strum,airguitar.play"
+    kube32.io/tick-interval: "50ms"
+    kube32.io/wasm-stack: "16Ki"
+    kube32.io/execution-budget: "off"
+spec:
+  enableServiceLinks: false
+  nodeSelector:
+    kube32.io/board: macos
+  containers:
+    - name: synth
+      image: wasm://inline/airguitar-synth
+      ports:
+        - name: http
+          containerPort: 7000
+      resources:
+        requests:
+          memory: 256Ki
+          hardware.kube32.io/speaker: "1"
+        limits:
+          memory: 256Ki
+      securityContext:
+        capabilities:
+          add: [CHANNEL_IPC, SPEAKER]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: airguitar-synth
+  namespace: default
+  annotations:
+    kube32.io/notes: "Mac CoreAudio guitar synthesizer with 32-event strum ring buffer (GET /history) and coach sound injection (POST /play)."
+    kube32.io/mcp-tools: '[{"name":"airguitar_read_notes","title":"Read played guitar notes and live fretboard state","description":"Read recent played guitar notes, frets, strings, frequencies, timestamps, latency, and live neck state. Use source=player (default) for student strums only, and since_seq=latest_seq for incremental polling.","method":"GET","path":"/history","properties":{"source":{"type":"string","enum":["player","coach","all"],"description":"Filter by source: player (default), coach, or all"},"limit":{"type":"integer","description":"Max recent events (1-32, default 20)"},"since_seq":{"type":"integer","description":"Return only events with seq > since_seq (default 0)"}},"required":[]},{"name":"airguitar_play_example","title":"Play an example guitar chord, note, arpeggio, or progression","description":"Synthesize and play an example guitar sound out loud on the Mac speaker (recorded with source=coach). Pass chord (Em,E,Am,A,C,G,D,Dm,F,Bm,E7,A7,G7,D7,C7,open or single note like E2,F#3), frets (6 ints [E2..E4], -1=muted), fret+strings_mask, or sequence (up to 9 chords/notes with step_ms).","method":"POST","path":"/play","properties":{"chord":{"type":"string","description":"Named chord preset or single note (e.g. Em, G, C, D, F#3)"},"frets":{"type":"array","items":{"type":"integer"},"description":"6-string frets [E2,A2,D3,G3,B3,E4], -1=muted"},"fret":{"type":"integer","description":"Single fret (0-20) applied to strings_mask"},"strings_mask":{"type":"integer","description":"6-bit string mask (1=E2..32=E4, 63=all)"},"stagger_ms":{"type":"integer","description":"Delay between strings in ms (15=strum, 140-200=arpeggio)"},"sequence":{"type":"array","items":{"type":"string"},"description":"Up to 9 chords or notes played in sequence, e.g. [\"G\",\"Em\",\"C\",\"D\"]"},"step_ms":{"type":"integer","description":"Ms between steps in sequence (120-1500, default 500)"},"volume":{"type":"integer","description":"Volume percent (1-100)"}},"required":[]}]'
+spec:
+  selector:
+    app: airguitar
+    role: synth
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: airguitar
+  namespace: default
+  annotations:
+    kube32.io/event-stream: "/airguitar/events=airguitar.control,airguitar.strum,airguitar.state,airguitar.play"
+spec:
+  rules:
+    - http:
+        paths:
+          - path: /airguitar/strum
+            pathType: Prefix
+            backend:
+              service:
+                name: airguitar-strum
+                port:
+                  number: 80
+          - path: /airguitar/neck
+            pathType: Prefix
+            backend:
+              service:
+                name: airguitar-neck
+                port:
+                  number: 80
+          - path: /airguitar/synth
+            pathType: Prefix
+            backend:
+              service:
+                name: airguitar-synth
+                port:
+                  number: 80
+          - path: /strum
+            pathType: Prefix
+            backend:
+              service:
+                name: airguitar-strum
+                port:
+                  number: 80
+          - path: /neck
+            pathType: Prefix
+            backend:
+              service:
+                name: airguitar-neck
+                port:
+                  number: 80
+          - path: /synth
+            pathType: Prefix
+            backend:
+              service:
+                name: airguitar-synth
+                port:
+                  number: 80
+          - path: /airguitar
+            pathType: Prefix
+            backend:
+              service:
+                name: airguitar-neck
+                port:
+                  number: 80
