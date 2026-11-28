@@ -9,7 +9,10 @@
 # Override KUBE32_ROOT if your kube32 checkout is elsewhere:
 #   make KUBE32_ROOT=/path/to/kube32
 PYTHON ?= python3
-KUBE32_ROOT ?= $(firstword $(wildcard ../kube32/.agents/session/mosaico/wt-kit) $(wildcard ../kube32))
+KUBE32_ROOT ?= $(firstword \
+  $(if $(wildcard ../kube32/managed_components/espressif__bmi270_sensor/firmware/bmi270_image.h),../kube32) \
+  $(wildcard ../kube32/.agents/session/mosaico/wt-kit) \
+  $(wildcard ../kube32))
 KUBE32_ABS := $(abspath $(KUBE32_ROOT))
 BUILD_ABS := $(abspath build)
 MANIFEST_IN := manifests/airguitar.yaml
