@@ -50,26 +50,27 @@ int32_t k32_camera_capture_tensor(int8_t* out, uint32_t out_w, uint32_t out_h, u
 #define WEIGHTS_BUF_CAP        (24u * 1024u)
 #define DEFAULT_SEQ_BASE       100000u
 
-/* Snappy 25 FPS instant-impulse defaults (CAM_ROT=90 -> physical DOWN = +cy) */
+/* Snappy 25 FPS jitter-free impulse defaults (CAM_ROT=90 -> physical DOWN = +cy) */
 #define DEF_CAM_ROT            90u
 #define DEF_AXIS               0u      /* 0=y (cy), 1=x (cx) */
 #define DEF_INVERT             0u      /* 0=normal, 1=invert polarity */
 #define DEF_TRIGGER_MODE       1u      /* 1=impulse (instant), 0=zone */
 #define DEF_ZONE_Y             0.55f
 #define DEF_HYST_Y             0.07f
-#define DEF_MIN_VY             0.70f   /* screen heights / sec */
-#define DEF_MIN_DISP           0.045f  /* min stroke displacement from turnaround */
-#define DEF_REARM_DISP         0.040f  /* reversal displacement to re-arm */
+#define DEF_MIN_VY             0.75f   /* screen heights / sec */
+#define DEF_MIN_DISP           0.060f  /* min stroke displacement from turnaround */
+#define DEF_REARM_DISP         0.055f  /* upward lift displacement to re-arm */
 #define DEF_MIN_CONF           0.45f
-#define DEF_DEBOUNCE_MS        90u
+#define DEF_DEBOUNCE_MS        160u
+#define DEF_MAX_DT_MS          120u    /* skip trigger after transient frame stall */
 #define DEF_TRACK_TIMEOUT_MS   500u
-#define DEF_UP_STRUM           1u
+#define DEF_UP_STRUM           0u      /* down-strum only by default (opt-in via POST /config?up_strum=1) */
 #define DEF_MIN_CUTOFF         5.50f   /* Hz (snappy, minimal phase lag) */
 #define DEF_BETA               0.90f   /* fast dynamic tracking */
 #define DEF_D_CUTOFF           4.00f   /* Hz */
 #define DEF_ZONE_X_MIN         0.00f
 #define DEF_ZONE_X_MAX         1.00f
-#define DEF_LOG_EVERY          25u
+#define DEF_LOG_EVERY          500u
 #define DEF_AUTO_CAM           1u
 #define DEF_JPEG_Q             50u
 
@@ -104,6 +105,7 @@ static float    cfg_d_cutoff = DEF_D_CUTOFF;
 static float    cfg_zone_x_min = DEF_ZONE_X_MIN;
 static float    cfg_zone_x_max = DEF_ZONE_X_MAX;
 static uint32_t cfg_debounce_ms = DEF_DEBOUNCE_MS;
+static uint32_t cfg_max_dt_ms = DEF_MAX_DT_MS;
 static uint32_t cfg_track_timeout_ms = DEF_TRACK_TIMEOUT_MS;
 static uint8_t  cfg_up_strum = DEF_UP_STRUM;
 static uint32_t cfg_log_every = DEF_LOG_EVERY;
@@ -599,11 +601,18 @@ static NOINLINE detect_result_t process_detection(float cx, float cy, float w, f
     if (cfg_invert) p = 1.0f - p;
 
     int64_t dt_ms = g_tracked ? (det_t_ms - g_last_det_t_ms) : 0;
+    int stall_frame = (g_tracked && dt_ms > (int64_t)cfg_max_dt_ms) ? 1 : 0;
     if (!g_tracked || dt_ms <= 0 || dt_ms > (int64_t)cfg_track_timeout_ms) {
         one_euro_reset(&g_filt_x);
         one_euro_reset(&g_filt_y);
         one_euro_reset(&g_filt_p);
         g_tracked = 0u;
+        stall_frame = 0;
+    } else if (stall_frame) {
+        /* Clear stale derivative state before one_euro_update so recovery frame never spikes vp_eff */
+        one_euro_reset(&g_filt_x);
+        one_euro_reset(&g_filt_y);
+        one_euro_reset(&g_filt_p);
     }
 
     float dt_s = (dt_ms > 0) ? ((float)dt_ms * 0.001f) : (1.0f / 25.0f);
@@ -641,17 +650,19 @@ static NOINLINE detect_result_t process_detection(float cx, float cy, float w, f
     g_tracked = 1u;
     g_valid_detect_count++;
 
-    if (!was_tracked) {
+    if (!was_tracked || stall_frame) {
         g_peak_min = p;
         g_peak_max = p;
         g_stroke_low = p;
         g_stroke_hi = p;
-        if (cfg_trigger_mode == 1u) {
-            g_armed_down = 1u;
-            g_armed_up = 1u;
-        } else {
-            g_armed_down = (fp < cfg_zone_y) ? 1u : 0u;
-            g_armed_up   = (fp > cfg_zone_y) ? 1u : 0u;
+        if (!was_tracked) {
+            if (cfg_trigger_mode == 1u) {
+                g_armed_down = 1u;
+                g_armed_up = 1u;
+            } else {
+                g_armed_down = (fp < cfg_zone_y) ? 1u : 0u;
+                g_armed_up   = (fp > cfg_zone_y) ? 1u : 0u;
+            }
         }
     } else {
         int64_t since_strum = det_t_ms - g_last_strum_t_ms;
@@ -841,6 +852,7 @@ K32_EXPORT("k32_init") int32_t k32_init(void) {
     cfg_rearm_disp = clampf_local(env_float("REARM_DISP", DEF_REARM_DISP), 0.01f, 0.40f);
     cfg_min_conf = clampf_local(env_float("MIN_CONF", DEF_MIN_CONF), 0.05f, 0.99f);
     cfg_debounce_ms = env_u32("DEBOUNCE_MS", DEF_DEBOUNCE_MS);
+    cfg_max_dt_ms = env_u32("MAX_DT_MS", DEF_MAX_DT_MS);
     cfg_track_timeout_ms = env_u32("TRACK_TIMEOUT_MS", DEF_TRACK_TIMEOUT_MS);
     cfg_up_strum = (uint8_t)(env_u32("UP_STRUM", DEF_UP_STRUM) ? 1u : 0u);
     cfg_log_every = env_u32("LOG_EVERY", DEF_LOG_EVERY);
@@ -907,6 +919,7 @@ static NOINLINE void write_config_json(ag_writer_t* w) {
     ag_w_str(w, ",\"rearm_disp\":"); w_f3(w, cfg_rearm_disp);
     ag_w_str(w, ",\"min_conf\":"); w_f3(w, cfg_min_conf);
     ag_w_str(w, ",\"debounce_ms\":"); ag_w_u64(w, cfg_debounce_ms);
+    ag_w_str(w, ",\"max_dt_ms\":"); ag_w_u64(w, cfg_max_dt_ms);
     ag_w_str(w, ",\"track_timeout_ms\":"); ag_w_u64(w, cfg_track_timeout_ms);
     ag_w_str(w, ",\"up_strum\":"); ag_w_u64(w, cfg_up_strum);
     ag_w_str(w, ",\"min_cutoff\":"); w_f3(w, cfg_min_cutoff);
@@ -1122,6 +1135,7 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
         if (param_get_float(body, blen, query, qlen, "zone_x_min", &fv)) cfg_zone_x_min = clampf_local(fv, 0.0f, 0.95f);
         if (param_get_float(body, blen, query, qlen, "zone_x_max", &fv)) cfg_zone_x_max = clampf_local(fv, 0.05f, 1.0f);
         if (param_get_i64(body, blen, query, qlen, "debounce_ms", &iv) && iv >= 20 && iv <= 2000) cfg_debounce_ms = (uint32_t)iv;
+        if (param_get_i64(body, blen, query, qlen, "max_dt_ms", &iv) && iv >= 40 && iv <= 2000) cfg_max_dt_ms = (uint32_t)iv;
         if (param_get_i64(body, blen, query, qlen, "track_timeout_ms", &iv) && iv >= 50 && iv <= 5000) cfg_track_timeout_ms = (uint32_t)iv;
         if (param_get_i64(body, blen, query, qlen, "up_strum", &iv)) cfg_up_strum = iv ? 1u : 0u;
         if (param_get_i64(body, blen, query, qlen, "log_every", &iv) && iv >= 0 && iv <= 1000) cfg_log_every = (uint32_t)iv;

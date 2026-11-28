@@ -11,6 +11,7 @@ metadata:
     kube32.io/wasm-stack: "8Ki"
     kube32.io/tick-interval: "50ms"
     kube32.io/execution-budget: "off"
+    kube32.io/core: "1"
     kube32.io/blobs: "fist-yolo-weights"
 spec:
   enableServiceLinks: false
@@ -39,21 +40,23 @@ spec:
         - name: TRIGGER_MODE
           value: "1"
         - name: MIN_VY
-          value: "0.70"
+          value: "0.75"
         - name: MIN_DISP
-          value: "0.045"
+          value: "0.060"
         - name: REARM_DISP
-          value: "0.040"
+          value: "0.055"
         - name: DEBOUNCE_MS
-          value: "90"
+          value: "160"
+        - name: MAX_DT_MS
+          value: "120"
         - name: TRACK_TIMEOUT_MS
           value: "500"
         - name: UP_STRUM
-          value: "1"
+          value: "0"
         - name: MIN_CONF
           value: "0.45"
         - name: LOG_EVERY
-          value: "25"
+          value: "500"
       resources:
         requests:
           memory: 512Ki

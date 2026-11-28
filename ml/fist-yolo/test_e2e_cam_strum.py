@@ -72,12 +72,7 @@ def main() -> int:
         assert all(int(s["decode_ms"]) == 0 for s in samples), "Expected zero-JPEG decode_ms=0"
         assert min_tot < 50, f"Expected sub-50ms steady-state total_ms, got min_tot={min_tot} ms"
 
-    print("=== 2. Verify GET /frame.jpg returns valid hardware JPEG ===")
-    jpg = http_bytes(f"{args.cam_url}/frame.jpg", cam_hdrs)
-    assert len(jpg) > 2000 and jpg[:2] == b"\xff\xd8", f"Invalid JPEG ({len(jpg)} B)"
-    print(f"  /frame.jpg OK: {len(jpg)} bytes, SOI=ffd8")
-
-    print("=== 3. Verify co-located airguitar-neck on esp32-d1177a is still healthy & ticking ===")
+    print("=== 2. Verify co-located airguitar-neck on esp32-d1177a is still healthy & ticking ===")
     nk0 = http_json("GET", f"{args.neck_url}/status", neck_hdrs)
     time.sleep(0.6)
     nk1 = http_json("GET", f"{args.neck_url}/status", neck_hdrs)
@@ -85,9 +80,12 @@ def main() -> int:
     print(f"  airguitar-neck imu_ok={nk1['imu_ok']} imu_samples={nk0['imu_samples']}->{nk1['imu_samples']} (+{imu_delta} in 0.6s) play_count={nk1['play_count']}")
     assert nk1.get("imu_ok") is True and imu_delta > 0, (nk0, nk1)
 
-    print("=== 4. Pause auto_cam briefly for deterministic down/jitter/up kinematics + CoreAudio E2E ===")
+    print("=== 3. Pause auto_cam briefly for /frame.jpg + deterministic down/lift/stall/jitter + CoreAudio E2E ===")
     http_json("POST", f"{args.cam_url}/config", cam_hdrs, {"auto_cam": 0})
     try:
+        jpg = http_bytes(f"{args.cam_url}/frame.jpg", cam_hdrs)
+        assert len(jpg) > 2000 and jpg[:2] == b"\xff\xd8", f"Invalid JPEG ({len(jpg)} B)"
+        print(f"  /frame.jpg OK: {len(jpg)} bytes, SOI=ffd8")
         http_json("POST", f"{args.cam_url}/reset", cam_hdrs, {})
         synth_before = http_json("GET", f"{args.synth_url}/history?source=player&limit=5", synth_hdrs)
         before_seq = int(synth_before.get("latest_seq", 0))
@@ -95,25 +93,51 @@ def main() -> int:
 
         t = 20000
         down_fired = []
-        # Instant frame-1 impulse test: starts at 0.25 -> flicks down 0.06 in 40ms (fires IMMEDIATELY at 0.31, no wait for 0.55!)
-        for idx, cy in enumerate((0.25, 0.31, 0.45, 0.60)):
+        # 1. Instant frame-1 down-strum: 0.25 -> 0.32 (+0.07 in 40ms -> fires on frame #1!)
+        for idx, cy in enumerate((0.25, 0.32, 0.46, 0.62)):
             r = http_json(
                 "POST",
                 f"{args.cam_url}/detect",
                 cam_hdrs,
                 {"cx": 0.50, "cy": cy, "w": 0.18, "h": 0.20, "conf": 0.92, "t_ms": t, "present": 1},
             )
-            print(f"  DOWN[{idx}] t={t} cy={cy:.2f} -> p={r.get('p_raw', cy):.3f} vy={r['vy']:+.3f} fired={r['strum_fired']} dir={r['dir']} seq={r['seq']} rc={r['emit_rc']}")
+            print(f"  DOWN1[{idx}] t={t} cy={cy:.2f} -> p={r.get('p_raw', cy):.3f} vy={r['vy']:+.3f} fired={r['strum_fired']} dir={r['dir']} seq={r['seq']} rc={r['emit_rc']}")
             if r["strum_fired"]:
                 down_fired.append((idx, r))
             t += 40
         assert len(down_fired) == 1 and down_fired[0][1]["dir"] == "down", down_fired
-        assert down_fired[0][0] == 1, f"Expected INSTANT frame-1 firing at cy=0.31, fired at step {down_fired[0][0]}"
-        down_fired = [down_fired[0][1]]
+        assert down_fired[0][0] == 1, f"Expected INSTANT frame-1 firing at cy=0.32, fired at step {down_fired[0][0]}"
+        first_strum = down_fired[0][1]
 
-        # Hover jitter (+/-0.008 tremor -> 0 strums)
+        # 2. Lift hand back up (0.62 -> 0.48 -> 0.28): with default up_strum=0 MUST fire 0 double-hits and cleanly re-arm down!
+        lift_fired = 0
+        for cy in (0.56, 0.44, 0.28):
+            t += 40
+            r = http_json(
+                "POST",
+                f"{args.cam_url}/detect",
+                cam_hdrs,
+                {"cx": 0.50, "cy": cy, "w": 0.18, "h": 0.20, "conf": 0.91, "t_ms": t, "present": 1},
+            )
+            if r["strum_fired"]:
+                lift_fired += 1
+        assert lift_fired == 0, f"Return lift should not double-fire with up_strum=0, got {lift_fired}"
+        print("  RETURN LIFT double-fires: 0 (PASS, down re-armed)")
+
+        # 3. Stall guard: transient dt=220ms (> max_dt_ms=120) must NOT fire a phantom catch-up burst!
+        t += 220
+        r_stall = http_json(
+            "POST",
+            f"{args.cam_url}/detect",
+            cam_hdrs,
+            {"cx": 0.50, "cy": 0.55, "w": 0.18, "h": 0.20, "conf": 0.92, "t_ms": t, "present": 1},
+        )
+        assert not r_stall["strum_fired"], f"Stall frame dt=220ms should not fire phantom strum: {r_stall}"
+        print("  STALL GUARD (dt=220ms): 0 phantom strums (PASS)")
+
+        # 4. Hover jitter (+/-0.008 tremor -> 0 strums)
         jitter = 0
-        for cy in (0.605, 0.598, 0.606, 0.599):
+        for cy in (0.556, 0.548, 0.555, 0.549):
             t += 40
             r = http_json(
                 "POST",
@@ -126,23 +150,23 @@ def main() -> int:
         assert jitter == 0, f"Unexpected jitter strums: {jitter}"
         print("  JITTER strums: 0 (PASS)")
 
-        # Instant frame-1 UP-STRUM flick from 0.60 -> 0.53 (after >=90ms debounce)
-        t += 120
-        up_fired = []
-        for idx, cy in enumerate((0.60, 0.53, 0.38)):
+        # 5. Clean second downward flick after lift -> fires immediately on frame #1!
+        t += 80
+        down2 = []
+        for idx, cy in enumerate((0.26, 0.34, 0.50)):
             r = http_json(
                 "POST",
                 f"{args.cam_url}/detect",
                 cam_hdrs,
                 {"cx": 0.50, "cy": cy, "w": 0.18, "h": 0.20, "conf": 0.93, "t_ms": t, "present": 1},
             )
-            print(f"  UP[{idx}]   t={t} cy={cy:.2f} -> p={r.get('p_raw', cy):.3f} vy={r['vy']:+.3f} fired={r['strum_fired']} dir={r['dir']} seq={r['seq']} rc={r['emit_rc']}")
+            print(f"  DOWN2[{idx}] t={t} cy={cy:.2f} -> p={r.get('p_raw', cy):.3f} vy={r['vy']:+.3f} fired={r['strum_fired']} dir={r['dir']} seq={r['seq']} rc={r['emit_rc']}")
             if r["strum_fired"]:
-                up_fired.append((idx, r))
+                down2.append((idx, r))
             t += 40
-        assert len(up_fired) == 1 and up_fired[0][1]["dir"] == "up", up_fired
-        assert up_fired[0][0] == 1, f"Expected INSTANT frame-1 up-strum at cy=0.53, fired at step {up_fired[0][0]}"
-        up_fired = [up_fired[0][1]]
+        assert len(down2) == 1 and down2[0][1]["dir"] == "down" and down2[0][0] == 1, down2
+        down_fired = [first_strum]
+        up_fired = [down2[0][1]]
 
         time.sleep(0.5)
         nk2 = http_json("GET", f"{args.neck_url}/status", neck_hdrs)
@@ -164,7 +188,7 @@ def main() -> int:
         logs = subprocess.check_output(["kubectl", "--context", "mosaico", "logs", "airguitar-cam-strum"], text=True)
         for line in logs.strip().splitlines()[-12:]:
             print(" ", line)
-        assert "ev=frame" in logs and "ev=strum" in logs, logs
+        assert "ev=strum" in logs, logs
     finally:
         http_json("POST", f"{args.cam_url}/config", cam_hdrs, {"auto_cam": 1})
 
