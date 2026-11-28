@@ -2,7 +2,31 @@
 
 **Saturday, 28 November 2026 · AWS Office, Level 35, Mid Valley City, Kuala Lumpur · Submit by 3:30 PM MYT.** [Participant handbook, pp. 1–2, 10](https://www.canva.com/design/DAHaZPA1tVw/9AQni-Er5oBlhfzI521caQ/view#10) · [Submission portal](https://hackathon.convoai.club/sign-in)
 
-**Build one interaction a judge can understand on camera.** Show a person doing a real task, the device sensing or responding, where Agora carries the interaction, and the result the person gets. Physical execution, reliability and Agora integration together account for **55 of 100 points**. They are also the first three tie-breakers. An extra piece of hardware earns its place if removing it would materially weaken that interaction. [Handbook, pp. 13–15](https://www.canva.com/design/DAHaZPA1tVw/9AQni-Er5oBlhfzI521caQ/view#13)
+## Geektar · Track 2, Best Innovation
+
+**Team concept.** Geektar is a pocket air guitar for learners who cannot afford a full-size guitar or want to practise away from theirs. The left hand selects a chord on an Espressif ESP-Mosaico (ESP32-S31). The right hand strums an M5Stack Cardputer-Adv. An Agora voice coach cues a song passage, reviews what the learner played and helps them retry a difficult change. Portability can be shown on camera. A price comparison will need an estimated parts cost.
+
+**What to prove to judges.** Let them hear a missed chord change, hear the coach identify the exact strum, then hear the learner fix it. Showing both hands and the expected and played chord gives judges a way to check the coach's feedback themselves. Physical execution, reliability and Agora integration account for **55 of 100 points** and are the first three tie-breakers. [Handbook, pp. 13–15](https://www.canva.com/design/DAHaZPA1tVw/9AQni-Er5oBlhfzI521caQ/view#13)
+
+### The two-minute demo
+
+| Time | What the judge sees and hears |
+|---|---|
+| 0:00–0:15 | Show both handhelds. The learner asks, “Let's practise the chorus of *Perfect* by Ed Sheeran. Can you start me off?” |
+| 0:15–0:30 | The coach acknowledges the request. The practice app plays a count-in and a short musical lead-in at the chosen tempo. |
+| 0:30–0:55 | The learner plays a short phrase and deliberately holds the first chord one strum too long. Each right-hand stroke sounds the chord selected at that instant. Show the expected chord, played chord and stroke strength beside the hands. |
+| 0:55–1:15 | The learner asks, “How did I do?” The coach uses the recorded attempt to name the missed change and give one cue, such as “You held the first chord through the downstroke in bar two. Make the change just before that stroke.” |
+| 1:15–1:45 | Replay the same bars. The coach checks the new attempt. If the learner lands the change, it can say, “Yes, you had the new chord on the first downstroke that time.” |
+| 1:45–2:00 | Show the two attempts side by side and identify which device supplied each measurement and how Agora retrieved it. |
+
+### What the prototype needs to measure
+
+- **Left hand.** The Mosaico has a six-axis motion sensor and a touchscreen. One candidate is to map a few stable board tilts to chords and display the active chord. That measures a chord selection. Identifying which finger touched a particular string or fret would need finger-position input. The coach can still show a real guitar chord diagram and teach the target fingering. The team's intended gesture is an open design choice. [Espressif board guide](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s31/esp-mosaico/index.html)
+- **Right hand.** The Cardputer-Adv has a BMI270 six-axis motion sensor. Start with one audible chord per deliberate stroke. Use the motion peak as a measure of relative strength and check that soft and strong strokes sound different. Test a return swing so the instrument plays exactly the strokes the learner intended. [M5Stack board guide](https://docs.m5stack.com/en/core/Cardputer-Adv)
+- **Sound and timing.** A proposed demo setup uses a laptop to play both the musical lead-in and the learner's chords. Use the same playback clock to time each strum and associate it with the selected chord. The learner hears the result immediately, while the completed take remains available for review.
+- **Coach.** Compare each take with a short reference chart for the chosen arrangement of *Perfect*. Give the agent the expected chord, played chord, bar, beat and relative stroke strength for the passage it is reviewing. An Agora custom tool can retrieve the latest take over HTTPS when the learner asks for feedback. Keep the earlier attempt for the retry comparison. [Agora custom tools guide](https://docs.agora.io/en/ai/build/tools/custom-tools)
+
+**First bench test.** Hold a chord on the Mosaico and make one gentle and one strong strum with the Cardputer. Change chord and repeat. Listen for four sounds, then inspect the four recorded events. Once those match the two hands, have the coach retrieve that take and describe one event correctly. This tests the interaction the rest of the demo depends on.
 
 ## Choose the award your demo can substantiate
 
