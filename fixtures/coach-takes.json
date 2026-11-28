@@ -1,0 +1,27 @@
+{
+  "passage_id": "test-g-to-c",
+  "description": "Two-bar test exercise with one downstroke per bar. Time is relative to the first downbeat after the lead-in. Strength is relative to the player's calibration, on a 0 to 1 scale.",
+  "takes": [
+    {
+      "take_id": "take-1",
+      "status": "complete",
+      "strokes": [
+        { "bar": 1, "beat": 1, "at_ms": 0, "expected_chord": "G", "played_chord": "G", "direction": "down", "strength": 0.62 },
+        { "bar": 2, "beat": 1, "at_ms": 2000, "expected_chord": "C", "played_chord": "G", "direction": "down", "strength": 0.74 }
+      ]
+    },
+    {
+      "take_id": "take-2",
+      "status": "complete",
+      "strokes": [
+        { "bar": 1, "beat": 1, "at_ms": 0, "expected_chord": "G", "played_chord": "G", "direction": "down", "strength": 0.66 },
+        { "bar": 2, "beat": 1, "at_ms": 2000, "expected_chord": "C", "played_chord": "C", "direction": "down", "strength": 0.71 }
+      ]
+    },
+    {
+      "take_id": "take-3",
+      "status": "no_input",
+      "strokes": []
+    }
+  ]
+}

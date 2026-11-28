@@ -24,9 +24,70 @@
 - **Left hand.** The Mosaico has a six-axis motion sensor and a touchscreen. One candidate is to map a few stable board tilts to chords and display the active chord. That measures a chord selection. Identifying which finger touched a particular string or fret would need finger-position input. The coach can still show a real guitar chord diagram and teach the target fingering. The team's intended gesture is an open design choice. [Espressif board guide](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s31/esp-mosaico/index.html)
 - **Right hand.** The Cardputer-Adv has a BMI270 six-axis motion sensor. Start with one audible chord per deliberate stroke. Use the motion peak as a measure of relative strength and check that soft and strong strokes sound different. Test a return swing so the instrument plays exactly the strokes the learner intended. [M5Stack board guide](https://docs.m5stack.com/en/core/Cardputer-Adv)
 - **Sound and timing.** A proposed demo setup uses a laptop to play both the musical lead-in and the learner's chords. Use the same playback clock to time each strum and associate it with the selected chord. The learner hears the result immediately, while the completed take remains available for review.
-- **Coach.** Compare each take with a short reference chart for the chosen arrangement of *Perfect*. Give the agent the expected chord, played chord, bar, beat and relative stroke strength for the passage it is reviewing. An Agora custom tool can retrieve the latest take over HTTPS when the learner asks for feedback. Keep the earlier attempt for the retry comparison. [Agora custom tools guide](https://docs.agora.io/en/ai/build/tools/custom-tools)
+- **Coach.** Keep a short reference chart for the chosen arrangement of *Perfect*. When the learner asks for feedback, the Agora agent uses MCP to read the take and explain one change to practise. Keep both attempts so the coach can check the retry. [Agora MCP guide](https://docs.agora.io/en/ai/build/tools/mcp-tools)
 
 **First bench test.** Hold a chord on the Mosaico and make one gentle and one strong strum with the Cardputer. Change chord and repeat. Listen for four sounds, then inspect the four recorded events. Once those match the two hands, have the coach retrieve that take and describe one event correctly. This tests the interaction the rest of the demo depends on.
+
+### Andrew's hardware and the Agora agent
+
+Proposed setup for the remaining 2½ hours. A practice app on the demo laptop can hold one session in memory, make the sound and expose the MCP tools. Andrew can use whichever device transport already works. The handoff is the content of two events.
+
+```mermaid
+flowchart LR
+    M[Mosaico] -->|chord selected| P[Practice app]
+    C[Cardputer-Adv] -->|strum direction and strength| P
+    P -->|play chord on each strum| S[Speaker]
+    U[Learner] <-->|voice| A[Agora agent]
+    A <-->|MCP · cue passage or read take| P
+```
+
+| Andrew sends | Practice app does |
+|---|---|
+| `{"kind":"chord","chord":"G"}` when the selection changes | Remember the active chord. |
+| `{"kind":"strum","direction":"down","strength":0.72}` once per stroke | Sound the active chord and record it with the stroke direction, relative strength (0–1) and time on the playback clock. |
+
+**Two tools for the agent.** Expose these names from the MCP server. The app handles every strum locally, so conversational latency stays out of the instrument.
+
+| Tool | Contract |
+|---|---|
+| `start_practice(passage_id, …)` | Select a passage of the prepared arrangement. In listen mode, play the selected notes at the requested speed and repeat count. In practice mode (the default), cue the passage, open a fresh take, and return its `take_id`. Time zero is the first downbeat after the lead-in. |
+| `review_take(take_id)` | Read that attempt. Return its status and strokes with expected chord, played chord, bar, beat, direction and strength. The chart supplies the targets. Only learner strokes count as observations. |
+
+**Agora setup.** Configure a Streamable HTTP MCP endpoint reachable from Agora. In the REST agent configuration, set `properties.llm.mcp_servers` (or `properties.mllm.mcp_servers` for a multimodal agent), allow the two exact tool names above, and set `properties.advanced_features.enable_tools` to `true`. Attaching the endpoint and enabling invocation are separate settings. [Agora MCP configuration and SDK examples](https://docs.agora.io/en/ai/build/tools/mcp-tools)
+
+**Coach instruction to paste**
+
+> You coach the prepared arrangement of Perfect. When asked to demonstrate, call start_practice in listen mode using the requested section, notes, speed and repeats. Remember the selection so “those notes again” works. When the learner wants to try, cue the chord accompaniment for the selected bars in practice mode and remember the new take ID. When asked for feedback, call review_take for that ID and give one correction grounded in a recorded stroke. If the take contains no strokes, tell the learner what was captured.
+
+**Test the conversation before the boards arrive.** Point the two tools at the [sample takes](fixtures/coach-takes.json). For the test passage `test-g-to-c`, have the stub return the next take ID on each start and the matching record on review. This is a synthetic G-to-C exercise. Load the team's *Perfect* arrangement for the filmed demo.
+
+| Voice test | What a passing interaction sounds like |
+|---|---|
+| “Start the exercise,” then “How did I do?” | The agent reads `take-1` and identifies G on the first downstroke of bar two, where C was expected. |
+| “Let me try again,” then “Did I get the change?” | It reads `take-2` and confirms the learner landed C on that stroke. |
+| Start once more, then ask for feedback without playing. | It reads `take-3`, reports that it received no strums and offers another attempt. |
+
+#### Let a judge choose any notes from Perfect
+
+Prepare one arrangement of *Perfect*. Give each melody note a section, a one-based number within that section, a bar, a start beat, a pitch and a duration. Store the tempo and the guitar chord changes on the same timeline. Start with the chorus so the first usable passage matches the planned demo. Add other sections as they are prepared.
+
+Give the coach a short index of the available sections, bar ranges and note counts. A judge could say “Play the third through sixth notes of the chorus twice at half speed.” The agent would send one call to `start_practice` with these arguments.
+
+```json
+{
+  "passage_id": "chorus",
+  "note_range": [3, 6],
+  "speed": 0.5,
+  "repeats": 2,
+  "mode": "listen"
+}
+```
+
+The player resolves the inclusive range against the score. A range of `[3, 3]` isolates one note. A `bar_range` can select whole bars, and omitting both ranges selects the whole passage. Slowing the phrase stretches its timing and sustains while preserving its pitches. If a request is outside the prepared material, return the available range so the coach can offer a playable selection.
+
+**Hands-on trial.** Let the judge choose a bar in the chorus, hear it once, then ask “Just the last two notes, slower.” Next, invite them to strum the chords for that bar. Save the selected bar and tempo with their take. The coach can demonstrate each melody note and use the boards' chord and strum data to assess their accompaniment.
+
+**Suggested use of the 150 minutes.** Spend 45 minutes in parallel on this voice test and Andrew's two sensor events, then 45 minutes joining them and getting two real takes. Reserve 30 minutes to rehearse and record the two-minute demo, and 30 minutes to finish the README, check the links and submit.
 
 ## Choose the award your demo can substantiate
 
