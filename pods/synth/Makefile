@@ -4,8 +4,8 @@ CLANG ?= $(if $(wildcard /opt/homebrew/opt/llvm@22/bin/clang),/opt/homebrew/opt/
 KUBE32_ROOT ?= ../../..
 OUT ?= $(KUBE32_ROOT)/images/sd/airguitar-synth.wasm
 
-CFLAGS = --target=wasm32 -Oz -nostdlib -ffreestanding -fno-exceptions -mcpu=mvp -msign-ext -mbulk-memory -Wall -Wextra -I$(KUBE32_ROOT)/include -I../common
-LDFLAGS = $(if $(findstring rust-lld,$(WASM_LD)),-flavor wasm) --no-entry --allow-undefined -z stack-size=16384 --initial-memory=262144 --max-memory=262144
+CFLAGS = --target=wasm32 -Oz -nostdlib -ffreestanding -fno-exceptions -mcpu=mvp -msign-ext -mbulk-memory -ffunction-sections -fdata-sections -Wall -Wextra -I$(KUBE32_ROOT)/include -I../common
+LDFLAGS = $(if $(findstring rust-lld,$(WASM_LD)),-flavor wasm) --no-entry --allow-undefined --gc-sections --strip-all -z stack-size=16384 --initial-memory=262144 --max-memory=262144
 
 all: $(OUT)
 

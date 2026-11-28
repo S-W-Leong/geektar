@@ -1,28 +1,26 @@
 /*
- * airguitar-synth: Mac speaker synthesizer Wasm pod for the 3-node kube32 air guitar.
+ * airguitar-synth: Unified 4-Instrument Live Jam Band Synthesizer Wasm pod
+ * running on Mac CoreAudio (48 kHz 12-voice polyphonic AudioQueue mixer).
  *
- * Subscribes via kube32.io/event-topics to:
- *   - airguitar.control  (calibrate / recalibrate / reset -> confirmation chime + log)
+ * Subscribes via kube32.io/event-topics to all 7 jam-band topics:
+ *   - airguitar.control  (calibrate / recalibrate / reset -> confirmation chime)
  *   - airguitar.state    (live fret / strings_mask / x_mm telemetry from ESP-Mosaico)
- *   - airguitar.strum    (trigger from AtomS3 Lite -> arms short fallback if play lags)
- *   - airguitar.play     (latched strum + fret + strings_mask from ESP-Mosaico -> play)
- *
- * Synthesizes realistic polyphonic 6-string guitar chords using fractional-delay
- * Karplus-Strong plucked string synthesis at 22050 Hz (1.0 s sustain, configurable
- * down-strum / arpeggio stagger, soft-clipped int16 PCM) via k32_audio_play.
+ *   - airguitar.strum    (trigger from AtomS3 Lite / cam-strum -> fallback if play lags)
+ *   - airguitar.play     (latched strum + fret + strings_mask -> 6-string Karplus-Strong guitar)
+ *   - airguitar.shaker   (Atom shaker -> studio egg-shaker / cabasa burst)
+ *   - airguitar.keys     (Cardputer keys -> epiano / synth / organ MIDI voices)
+ *   - airguitar.drums    (Cardputer Adv drums -> 8-pad analog drum kit)
  *
  * HTTP endpoints (on pod port, e.g. 17000/17001 on macOS):
- *   GET  /status   (or /)                       JSON diagnostics & latest guitar state
- *   GET  /history?limit=20&since_seq=0&source=player|coach|all
+ *   GET  /status   (or /)                       JSON diagnostics, per-instrument counts & live state
+ *   GET  /history?limit=20&since_seq=0&source=player|coach|all&instrument=all|guitar|shaker|keys|drums
  *                                               Ring buffer of last 32 played events + live neck state
- *   POST /play     (alias POST /inject)         Coach example sound injection (query or JSON body):
- *                                                 - chord=Em|E|Am|A|C|G|D|Dm|F|Bm|E7|A7|G7|D7|C7|open
- *                                                 - frets=0,2,2,0,0,0 (-1 = muted string)
- *                                                 - fret=5&strings=63 (or mask=63, or single string=0&fret=5)
- *                                                 - stagger_ms=15 (strum) .. 220 (arpeggio)
- *                                                 - sequence=Em,C,G,D&step_ms=450 (multi-chord/note riff)
- *                                                 - volume=100
- *   POST /test-strum?fret=0&strings=63          Direct test strum (alias for diagnostics/verifier)
+ *   POST /play     (alias POST /inject)         Coach / test sound injection (query or JSON body):
+ *                                                 - Guitar: chord, note, frets, fret+strings_mask, sequence
+ *                                                 - Shaker: instrument=shaker, vel, accent
+ *                                                 - Keys:   instrument=keys, midi, preset (0..2 or name), vel, dur
+ *                                                 - Drums:  instrument=drums, pad (0..7 or name), vel
+ *   POST /test-strum?fret=0&strings=63          Direct test strum
  *   POST /test-chime                            Direct calibration chime
  */
 #include "runtime/k32_app_abi.h"
@@ -30,10 +28,10 @@
 
 /* ---- Synthesis parameters -------------------------------------------- */
 #define SYNTH_RATE             22050u
-#define SYNTH_SAMPLES          22050u   /* 1.000 s per strum (<= k32_audio_play 1 s max) */
+#define SYNTH_SAMPLES          22050u   /* 1.000 s max per k32_audio_play call */
 #define CHIME_SAMPLES          7718u    /* 0.350 s two-tone calibration chime */
 #define RESET_CHIME_SAMPLES    6174u    /* 0.280 s reset blip */
-#define DEFAULT_STAGGER_MS     15u      /* down-strum stagger between active strings */
+#define DEFAULT_STAGGER_MS     9u       /* crisp down-strum stagger between active strings */
 #define MAX_STAGGER_MS         220u     /* arpeggio stagger upper bound */
 #define KS_MAX_DELAY           384u     /* >= 22050 / 82.41 (~268 samples) */
 
@@ -45,18 +43,27 @@
 #define SRC_PLAYER             0u
 #define SRC_COACH              1u
 
+#define INST_GUITAR            0u
+#define INST_SHAKER            1u
+#define INST_KEYS              2u
+#define INST_DRUMS             3u
+
 /* ---- Data types ------------------------------------------------------ */
 
 typedef struct {
     uint32_t seq;                    /* Strictly monotonic history seq (1, 2, ...) */
-    uint32_t strum_seq;              /* AtomS3/Mosaico seq (0 for coach) */
+    uint32_t strum_seq;              /* Source device event seq (0 for coach) */
     uint8_t  source;                 /* SRC_PLAYER or SRC_COACH */
+    uint8_t  instrument;             /* INST_GUITAR | SHAKER | KEYS | DRUMS */
     uint8_t  calibrated;
-    uint8_t  fret;                   /* Base fret (0 for custom per-string chords) */
-    uint8_t  pressed_mask;           /* Raw touched mask (or active mask for coach) */
-    uint8_t  strings_mask;           /* Effective played 6-bit mask */
-    int8_t   frets[AG_NUM_STRINGS];  /* Per-string fret 0..20, or -1 if muted */
-    uint16_t stagger_ms;
+    uint8_t  fret;                   /* Guitar base fret */
+    uint8_t  pressed_mask;           /* Guitar raw touched mask */
+    uint8_t  strings_mask;           /* Guitar effective played mask */
+    int8_t   frets[AG_NUM_STRINGS];  /* Guitar per-string fret 0..20, or -1 if muted */
+    uint8_t  vel;                    /* Velocity 1..100 */
+    uint8_t  meta_a;                 /* Shaker: accent | Keys: midi | Drums: pad */
+    uint8_t  meta_b;                 /* Keys: preset (0..2) */
+    uint16_t stagger_ms;             /* Guitar stagger_ms | Keys dur_ms */
     int32_t  x_mm;
     int32_t  latency_ms;
     int32_t  synth_ms;
@@ -65,8 +72,8 @@ typedef struct {
     int64_t  t_atom_ms;
     int64_t  t_mosaico_ms;
     int64_t  t_synth_ms;
-    char     origin[16];             /* "mosaico-play", "strum-fallback", "coach", "http-test" */
-    char     chord[12];              /* Named chord or note label, or "" */
+    char     origin[16];             /* "mosaico-play", "strum-fallback", "shaker", "keys", "drums", "coach" */
+    char     chord[12];              /* Chord/note/drum label */
 } hist_entry_t;
 
 typedef struct {
@@ -128,6 +135,10 @@ static uint32_t g_control_count = 0u;
 static uint32_t g_state_count = 0u;
 static uint32_t g_strum_count = 0u;
 static uint32_t g_play_count = 0u;
+static uint32_t g_guitar_count = 0u;
+static uint32_t g_shaker_count = 0u;
+static uint32_t g_keys_count = 0u;
+static uint32_t g_drums_count = 0u;
 static uint32_t g_player_count = 0u;
 static uint32_t g_coach_count = 0u;
 static uint32_t g_fallback_count = 0u;
@@ -135,6 +146,7 @@ static uint32_t g_dedup_count = 0u;
 static uint32_t g_test_strum_count = 0u;
 
 static uint32_t g_last_play_seq = 0u;
+static uint8_t  g_last_play_inst = INST_GUITAR;
 static uint8_t  g_last_play_fret = 0u;
 static uint8_t  g_last_play_pressed_mask = 0u;
 static uint8_t  g_last_play_mask = 0u;
@@ -148,7 +160,7 @@ static int64_t  g_last_play_rx_ms = 0;
 static char     g_last_play_src[24] = "none";
 static char     g_last_play_notes[96] = "none";
 
-/* ---- Freestanding helpers -------------------------------------------- */
+/* ---- Freestanding math & string helpers ------------------------------ */
 
 static uint32_t xorshift32(void) {
     uint32_t x = g_prng_state;
@@ -162,6 +174,37 @@ static uint32_t xorshift32(void) {
 static float rand_bipolar(void) {
     int32_t r = (int32_t)(xorshift32() >> 8) - 8388608;
     return (float)r * (1.0f / 8388608.0f);
+}
+
+/* Fast sine for normalized phase p in [0, 1), accurate to < 0.0011, zero libm. */
+static float fast_sin01(float p) {
+    int32_t ip = (int32_t)p;
+    p -= (float)ip;
+    if (p < 0.0f) p += 1.0f;
+    float t = p * 2.0f;
+    float sgn = 1.0f;
+    if (t >= 1.0f) {
+        t -= 1.0f;
+        sgn = -1.0f;
+    }
+    float y = 4.0f * t * (1.0f - t);
+    y = y * (0.775f + 0.225f * y);
+    return sgn * y;
+}
+
+/* Fast triangle wave for normalized phase p in [0, 1) -> [-1, 1]. */
+static float fast_tri01(float p) {
+    int32_t ip = (int32_t)p;
+    p -= (float)ip;
+    if (p < 0.0f) p += 1.0f;
+    return p < 0.5f ? (4.0f * p - 1.0f) : (3.0f - 4.0f * p);
+}
+
+static const char* inst_name(uint8_t inst) {
+    if (inst == INST_SHAKER) return "shaker";
+    if (inst == INST_KEYS) return "keys";
+    if (inst == INST_DRUMS) return "drums";
+    return "guitar";
 }
 
 static uint32_t slen(const char* s) {
@@ -291,7 +334,6 @@ static int parse_query_u32(const char* q, const char* qend, const char* key, uin
     return 1;
 }
 
-/* Locate `"<key>" : "<val>"` inside flat JSON [data, data+len). */
 static int json_get_str(const char* data, uint32_t len, const char* key,
                         const char** out_val, uint32_t* out_len) {
     if (!data || !key || len < 4u) return 0;
@@ -318,7 +360,6 @@ static int json_get_str(const char* data, uint32_t len, const char* key,
     return 0;
 }
 
-/* Locate `"<key>" : [...]` inside JSON [data, data+len). Returns interior slice. */
 static int json_get_array_slice(const char* data, uint32_t len, const char* key,
                                 const char** out_val, uint32_t* out_len) {
     if (!data || !key || len < 4u) return 0;
@@ -345,7 +386,6 @@ static int json_get_array_slice(const char* data, uint32_t len, const char* key,
     return 0;
 }
 
-/* Parse comma-separated 6 frets (e.g. "0,2,2,0,0,0" or "-1, 0, 2, 2, 1, 0"). */
 static int parse_frets_csv(const char* s, uint32_t len, int8_t out[AG_NUM_STRINGS]) {
     uint32_t idx = 0u;
     uint32_t p = 0u;
@@ -376,7 +416,40 @@ static int parse_frets_csv(const char* s, uint32_t len, int8_t out[AG_NUM_STRING
     return idx > 0u ? 1 : 0;
 }
 
-/* Resolve a named guitar chord preset (or a single note like "A2", "F#3", "E4"). */
+static int parse_drum_pad_str(const char* s, uint32_t len, uint32_t* out_pad) {
+    if (len == 0u) return 0;
+    if (s[0] >= '0' && s[0] <= '7' && len == 1u) {
+        *out_pad = (uint32_t)(s[0] - '0');
+        return 1;
+    }
+    for (uint32_t p = 0u; p < AG_DRUM_NUM_PADS; p++) {
+        if (str_eq_ci(s, len, ag_drum_name(p))) {
+            *out_pad = p;
+            return 1;
+        }
+    }
+    if (str_eq_ci(s, len, "hihat") || str_eq_ci(s, len, "hat")) { *out_pad = AG_DRUM_CHH; return 1; }
+    if (str_eq_ci(s, len, "tom-hi")) { *out_pad = AG_DRUM_TOM_HI; return 1; }
+    if (str_eq_ci(s, len, "tom-lo") || str_eq_ci(s, len, "tom")) { *out_pad = AG_DRUM_TOM_LO; return 1; }
+    return 0;
+}
+
+static int parse_keys_preset_str(const char* s, uint32_t len, uint32_t* out_preset) {
+    if (len == 0u) return 0;
+    if (s[0] >= '0' && s[0] <= '2' && len == 1u) {
+        *out_preset = (uint32_t)(s[0] - '0');
+        return 1;
+    }
+    for (uint32_t p = 0u; p < AG_KEYS_NUM_PRESETS; p++) {
+        if (str_eq_ci(s, len, ag_keys_preset_name(p))) {
+            *out_preset = p;
+            return 1;
+        }
+    }
+    if (str_eq_ci(s, len, "e-piano") || str_eq_ci(s, len, "rhodes")) { *out_preset = AG_KEYS_PRESET_EPIANO; return 1; }
+    return 0;
+}
+
 static int resolve_chord_or_note(const char* name, uint32_t len,
                                  int8_t out_frets[AG_NUM_STRINGS], char out_label[12]) {
     typedef struct { const char* name; int8_t f[6]; } chord_preset_t;
@@ -405,7 +478,6 @@ static int resolve_chord_or_note(const char* name, uint32_t len,
         { "open", {  0,  0,  0,  0,  0,  0 } },
     };
 
-    /* Trim whitespace / quotes */
     while (len > 0u && (name[0] == ' ' || name[0] == '\t' || name[0] == '"')) { name++; len--; }
     while (len > 0u && (name[len - 1u] == ' ' || name[len - 1u] == '\t' || name[len - 1u] == '"')) len--;
     if (len == 0u) return 0;
@@ -418,7 +490,6 @@ static int resolve_chord_or_note(const char* name, uint32_t len,
         }
     }
 
-    /* Try parsing as a single musical note name, e.g. "E2", "F#2", "Bb3", "E4" */
     if (len >= 2u && len <= 3u) {
         char pc = to_lower_ch(name[0]);
         int32_t semi = -1;
@@ -436,7 +507,6 @@ static int resolve_chord_or_note(const char* name, uint32_t len,
             if (pos + 1u == len && name[pos] >= '1' && name[pos] <= '6') {
                 int32_t oct = (int32_t)(name[pos] - '0');
                 int32_t midi = (oct + 1) * 12 + semi;
-                /* Pick the best string (lowest fret >= 0) */
                 int32_t best_s = -1;
                 int32_t best_f = 99;
                 for (int32_t s = 0; s < (int32_t)AG_NUM_STRINGS; s++) {
@@ -481,7 +551,21 @@ static void push_history(const hist_entry_t* e) {
     if (g_hist_count < HIST_CAP) g_hist_count++;
 }
 
-/* ---- Karplus-Strong plucked string synthesizer ----------------------- */
+static void finalize_pcm(uint32_t n, float norm_gain) {
+    for (uint32_t i = 0u; i < n; i++) {
+        float x = g_mix[i] * norm_gain;
+        float ax = x < 0.0f ? -x : x;
+        float y = x / (1.0f + 0.35f * ax);
+        if (y > 0.98f) y = 0.98f;
+        else if (y < -0.98f) y = -0.98f;
+        int32_t s = (int32_t)(y * 30000.0f);
+        if (s > 32767) s = 32767;
+        else if (s < -32767) s = -32767;
+        g_pcm[i] = (int16_t)s;
+    }
+}
+
+/* ---- 1. Guitar: Karplus-Strong plucked string synthesizer ------------ */
 
 static void ks_add_pluck(float freq_hz, uint32_t start, uint32_t total_samples,
                          float gain, float decay, float bright) {
@@ -553,20 +637,6 @@ static void ks_add_pluck(float freq_hz, uint32_t start, uint32_t total_samples,
     }
 }
 
-static void finalize_pcm(uint32_t n, float norm_gain) {
-    for (uint32_t i = 0u; i < n; i++) {
-        float x = g_mix[i] * norm_gain;
-        float ax = x < 0.0f ? -x : x;
-        float y = x / (1.0f + 0.35f * ax);
-        if (y > 0.98f) y = 0.98f;
-        else if (y < -0.98f) y = -0.98f;
-        int32_t s = (int32_t)(y * 30000.0f);
-        if (s > 32767) s = 32767;
-        else if (s < -32767) s = -32767;
-        g_pcm[i] = (int16_t)s;
-    }
-}
-
 static void format_frets_notes(const int8_t frets[AG_NUM_STRINGS], char* out, uint32_t cap) {
     str_builder_t sb;
     sb_init(&sb, out, cap);
@@ -586,7 +656,6 @@ static void format_frets_notes(const int8_t frets[AG_NUM_STRINGS], char* out, ui
     if (first) sb_str(&sb, "none");
 }
 
-/* Core synthesizer & logger for both player strums and coach injected chords. */
 static int32_t play_frets_chord(uint8_t source, const char* origin, const char* chord_label,
                                 uint32_t strum_seq, uint8_t calibrated, uint8_t base_fret,
                                 uint8_t pressed_mask, const int8_t frets_in[AG_NUM_STRINGS],
@@ -606,15 +675,13 @@ static int32_t play_frets_chord(uint8_t source, const char* origin, const char* 
         }
     }
     if (active_count == 0u) {
-        /* Fallback: open 6-string strum at base_fret */
         int8_t bf = base_fret > AG_MAX_FRET ? (int8_t)AG_MAX_FRET : (int8_t)base_fret;
         for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) frets[s] = bf;
         play_mask = AG_ALL_STRINGS_MASK;
         active_count = AG_NUM_STRINGS;
     }
     if (stagger_ms > MAX_STAGGER_MS) stagger_ms = MAX_STAGGER_MS;
-    if (volume_pct == 0u) volume_pct = 100u;
-    if (volume_pct > 100u) volume_pct = 100u;
+    if (volume_pct == 0u || volume_pct > 100u) volume_pct = 100u;
 
     int64_t t_start = k32_time_ms();
     for (uint32_t i = 0u; i < SYNTH_SAMPLES; i++) g_mix[i] = 0.0f;
@@ -624,7 +691,6 @@ static int32_t play_frets_chord(uint8_t source, const char* origin, const char* 
     static const float kGain[AG_NUM_STRINGS]   = { 1.05f,   1.00f,   0.96f,   0.92f,   0.88f,   0.85f   };
     static const float kNorm[AG_NUM_STRINGS + 1u] = { 1.0f, 1.35f, 1.02f, 0.86f, 0.76f, 0.69f, 0.64f };
 
-    /* Ensure the last plucked string still has >= 240 ms of ring within the 1.0 s buffer */
     uint32_t stagger_samples = ((uint32_t)stagger_ms * SYNTH_RATE) / 1000u;
     if (active_count > 1u) {
         uint32_t max_stagger = (SYNTH_SAMPLES - (SYNTH_RATE * 240u / 1000u)) / (active_count - 1u);
@@ -661,6 +727,7 @@ static int32_t play_frets_chord(uint8_t source, const char* origin, const char* 
 
     g_hist_seq++;
     g_play_count++;
+    g_guitar_count++;
     if (source == SRC_PLAYER) g_player_count++;
     else g_coach_count++;
 
@@ -668,11 +735,15 @@ static int32_t play_frets_chord(uint8_t source, const char* origin, const char* 
     entry.seq = g_hist_seq;
     entry.strum_seq = strum_seq;
     entry.source = source;
+    entry.instrument = INST_GUITAR;
     entry.calibrated = calibrated ? 1u : 0u;
     entry.fret = base_fret;
     entry.pressed_mask = pressed_mask;
     entry.strings_mask = play_mask;
     for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) entry.frets[s] = frets[s];
+    entry.vel = volume_pct;
+    entry.meta_a = 0u;
+    entry.meta_b = 0u;
     entry.stagger_ms = stagger_ms;
     entry.x_mm = x_mm;
     entry.latency_ms = latency_ms;
@@ -687,8 +758,8 @@ static int32_t play_frets_chord(uint8_t source, const char* origin, const char* 
     push_history(&entry);
     if (out_entry) *out_entry = entry;
 
-    /* Update last_play snapshot */
     g_last_play_seq = strum_seq ? strum_seq : g_hist_seq;
+    g_last_play_inst = INST_GUITAR;
     g_last_play_fret = base_fret;
     g_last_play_pressed_mask = pressed_mask;
     g_last_play_mask = play_mask;
@@ -709,7 +780,7 @@ static int32_t play_frets_chord(uint8_t source, const char* origin, const char* 
     str_builder_t lg;
     sb_init(&lg, g_log_buf, sizeof g_log_buf);
     sb_str(&lg, "[synth] t="); sb_i64(&lg, t_start); sb_str(&lg, "ms");
-    sb_str(&lg, " ev=play source="); sb_str(&lg, source == SRC_PLAYER ? "player" : "coach");
+    sb_str(&lg, " ev=play instrument=guitar source="); sb_str(&lg, source == SRC_PLAYER ? "player" : "coach");
     sb_str(&lg, " src="); sb_str(&lg, origin);
     sb_str(&lg, " seq="); sb_u64(&lg, strum_seq ? strum_seq : g_hist_seq);
     if (chord_label && chord_label[0]) {
@@ -747,6 +818,520 @@ static int32_t play_guitar_strum(uint8_t source, const char* origin, uint32_t se
     return play_frets_chord(source, origin, "", seq, calibrated, fret, raw_mask,
                             frets, x_mm, DEFAULT_STAGGER_MS, 100u,
                             t_atom_ms, t_mos_ms, 0);
+}
+
+/* ---- 2. Shaker: Studio egg-shaker / cabasa burst --------------------- */
+
+static int32_t play_shaker(uint8_t source, const char* origin, uint32_t dev_seq,
+                           uint8_t vel, uint8_t accent, int64_t t_dev_ms,
+                           hist_entry_t* out_entry) {
+    vel = ag_clamp_vel(vel);
+    accent = accent ? 1u : 0u;
+    int64_t t_start = k32_time_ms();
+
+    /* Accented forward shake: crisp 85 ms; soft back shake: gentle 62 ms */
+    uint32_t n = accent ? 1874u : 1367u;
+    uint32_t attack = accent ? 220u : 360u;    /* 10 ms sharp vs 16 ms soft swell */
+    float decay_k = accent ? 5.6f : 6.4f;
+    float hp_coef = accent ? 0.62f : 0.48f;
+    float lp_coef = accent ? 0.78f : 0.60f;
+    float level = (accent ? 0.92f : 0.62f) * (0.30f + 0.70f * ((float)vel / 100.0f));
+
+    float x_prev = 0.0f, hp1 = 0.0f, hp1_prev = 0.0f, hp2 = 0.0f, lp = 0.0f;
+    const float inv_n = 1.0f / (float)n;
+    const float inv_sr = 1.0f / (float)SYNTH_RATE;
+
+    for (uint32_t i = 0u; i < n; i++) {
+        float x = rand_bipolar();
+        /* 2-stage high-pass + gentle top-end polish for natural bead hiss */
+        hp1 = (x - x_prev) + hp_coef * hp1;
+        x_prev = x;
+        hp2 = (hp1 - hp1_prev) + (hp_coef * 0.75f) * hp2;
+        hp1_prev = hp1;
+        lp = lp_coef * hp2 + (1.0f - lp_coef) * lp;
+
+        float env;
+        if (i < attack) {
+            float u = (float)i / (float)attack;
+            env = u * u;
+        } else {
+            float u = (float)(i - attack) * inv_n;
+            env = k32_expf(-decay_k * u);
+        }
+        /* Subtle bead-rattle micro-envelope */
+        float rattle = 0.84f + 0.16f * fast_sin01((float)i * inv_sr * (accent ? 115.0f : 82.0f));
+        if (i + 120u > n) {
+            env *= (float)(n - i) * (1.0f / 120.0f);
+        }
+        g_mix[i] = lp * env * rattle * level;
+    }
+
+    finalize_pcm(n, 0.85f);
+    int32_t synth_ms = (int32_t)(k32_time_ms() - t_start);
+    int32_t audio_rc = k32_audio_play(g_pcm, n, SYNTH_RATE, 95u);
+
+    g_hist_seq++;
+    g_play_count++;
+    g_shaker_count++;
+    if (source == SRC_PLAYER) g_player_count++;
+    else g_coach_count++;
+
+    hist_entry_t entry;
+    entry.seq = g_hist_seq;
+    entry.strum_seq = dev_seq;
+    entry.source = source;
+    entry.instrument = INST_SHAKER;
+    entry.calibrated = g_calibrated;
+    entry.fret = 0u;
+    entry.pressed_mask = 0u;
+    entry.strings_mask = 0u;
+    for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) entry.frets[s] = -1;
+    entry.vel = vel;
+    entry.meta_a = accent;
+    entry.meta_b = 0u;
+    entry.stagger_ms = (uint16_t)(accent ? 85u : 62u);
+    entry.x_mm = 0;
+    entry.latency_ms = synth_ms;
+    entry.synth_ms = synth_ms;
+    entry.audio_rc = audio_rc;
+    entry.samples = n;
+    entry.t_atom_ms = t_dev_ms;
+    entry.t_mosaico_ms = 0;
+    entry.t_synth_ms = t_start;
+    scopy(entry.origin, sizeof entry.origin, origin);
+    scopy(entry.chord, sizeof entry.chord, accent ? "accent" : "soft");
+    push_history(&entry);
+    if (out_entry) *out_entry = entry;
+
+    g_last_play_seq = dev_seq ? dev_seq : g_hist_seq;
+    g_last_play_inst = INST_SHAKER;
+    g_last_audio_rc = audio_rc;
+    g_last_audio_samples = n;
+    g_last_synth_ms = synth_ms;
+    g_last_play_rx_ms = t_start;
+    scopy(g_last_play_src, sizeof g_last_play_src, origin);
+    scopy(g_last_play_notes, sizeof g_last_play_notes, accent ? "shaker:accent" : "shaker:soft");
+
+    str_builder_t lg;
+    sb_init(&lg, g_log_buf, sizeof g_log_buf);
+    sb_str(&lg, "[synth] t="); sb_i64(&lg, t_start); sb_str(&lg, "ms");
+    sb_str(&lg, " ev=shaker instrument=shaker source="); sb_str(&lg, source == SRC_PLAYER ? "player" : "coach");
+    sb_str(&lg, " seq="); sb_u64(&lg, dev_seq ? dev_seq : g_hist_seq);
+    sb_str(&lg, " accent="); sb_u64(&lg, accent);
+    sb_str(&lg, " vel="); sb_u64(&lg, vel);
+    sb_str(&lg, " samples="); sb_u64(&lg, n);
+    sb_str(&lg, " synth_ms="); sb_i64(&lg, synth_ms);
+    sb_str(&lg, " audio_rc="); sb_i64(&lg, audio_rc);
+    k32_log(lg.buf, lg.len);
+
+    return audio_rc;
+}
+
+/* ---- 3. Keys: E-Piano / Analog Synth / Drawbar Organ ----------------- */
+
+static int32_t play_keys(uint8_t source, const char* origin, uint32_t dev_seq,
+                         uint8_t midi, uint8_t vel, uint8_t preset, uint16_t dur_ms,
+                         int64_t t_dev_ms, hist_entry_t* out_entry) {
+    if (midi < AG_MIDI_MIN) midi = AG_MIDI_MIN;
+    if (midi > AG_MIDI_MAX) midi = AG_MIDI_MAX;
+    vel = ag_clamp_vel(vel);
+    if (preset >= AG_KEYS_NUM_PRESETS) preset = AG_KEYS_PRESET_EPIANO;
+    if (dur_ms < 180u) dur_ms = 180u;
+    if (dur_ms > 950u) dur_ms = 950u;
+
+    int64_t t_start = k32_time_ms();
+    uint32_t n = ((uint32_t)dur_ms * SYNTH_RATE) / 1000u;
+    if (n > SYNTH_SAMPLES) n = SYNTH_SAMPLES;
+
+    float f0 = ag_midi_freq_hz(midi);
+    float vgain = 0.35f + 0.65f * ((float)vel / 100.0f);
+    const float inv_sr = 1.0f / (float)SYNTH_RATE;
+    const float nyq = 10400.0f;
+
+    if (preset == AG_KEYS_PRESET_EPIANO) {
+        /* Rhodes-style electric piano: warm fundamental + bell tine overtones + tremolo */
+        float ph1 = 0.0f, ph2 = 0.0f, ph3 = 0.0f, ph7 = 0.0f, ph_trem = 0.0f;
+        float inc1 = f0 * inv_sr;
+        float inc2 = (f0 * 2.0f < nyq) ? (f0 * 2.0f * inv_sr) : 0.0f;
+        float inc3 = (f0 * 3.0f < nyq) ? (f0 * 3.0f * inv_sr) : 0.0f;
+        float inc7 = (f0 * 7.0f < nyq) ? (f0 * 7.0f * inv_sr) : 0.0f;
+        float inc_tr = 5.5f * inv_sr;
+        uint32_t att = 48u;
+        uint32_t rel = 1100u;
+        float tine_amp = 0.14f + 0.22f * ((float)vel / 100.0f);
+
+        for (uint32_t i = 0u; i < n; i++) {
+            float t = (float)i * inv_sr;
+            float e1 = k32_expf(-3.8f * t);
+            float e2 = k32_expf(-6.8f * t);
+            float e3 = k32_expf(-11.0f * t);
+            float e7 = k32_expf(-36.0f * t);
+            float s = e1 * fast_sin01(ph1);
+            if (inc2 > 0.0f) s += 0.28f * e2 * fast_sin01(ph2);
+            if (inc3 > 0.0f) s += 0.11f * e3 * fast_sin01(ph3);
+            if (inc7 > 0.0f) s += tine_amp * e7 * fast_sin01(ph7);
+            float trem = 1.0f - 0.08f * fast_sin01(ph_trem);
+
+            float env = vgain * trem;
+            if (i < att) env *= (float)i * (1.0f / (float)att);
+            if (i + rel > n) env *= (float)(n - i) * (1.0f / (float)rel);
+            g_mix[i] = s * env * 0.85f;
+
+            ph1 += inc1; if (ph1 >= 1.0f) ph1 -= 1.0f;
+            ph2 += inc2; if (ph2 >= 1.0f) ph2 -= 1.0f;
+            ph3 += inc3; if (ph3 >= 1.0f) ph3 -= 1.0f;
+            ph7 += inc7; if (ph7 >= 1.0f) ph7 -= 1.0f;
+            ph_trem += inc_tr; if (ph_trem >= 1.0f) ph_trem -= 1.0f;
+        }
+    } else if (preset == AG_KEYS_PRESET_SYNTH) {
+        /* Detuned dual sawtooth + triangle lead with smooth 1-pole LP filter envelope */
+        float ph_a = 0.0f, ph_b = 0.17f, ph_sub = 0.0f;
+        float inc_a = f0 * 0.9965f * inv_sr;
+        float inc_b = f0 * 1.0035f * inv_sr;
+        float inc_s = f0 * inv_sr;
+        float lp = 0.0f;
+        uint32_t att = 90u;
+        uint32_t rel = 1320u;
+
+        for (uint32_t i = 0u; i < n; i++) {
+            float t = (float)i * inv_sr;
+            float saw_a = 2.0f * ph_a - 1.0f;
+            float saw_b = 2.0f * ph_b - 1.0f;
+            float tri = fast_tri01(ph_sub);
+            float raw = 0.42f * saw_a + 0.42f * saw_b + 0.28f * tri;
+
+            /* Bright attack filter sweep settling to warm sustain */
+            float alpha = 0.16f + 0.44f * k32_expf(-9.5f * t);
+            lp += alpha * (raw - lp);
+
+            float env = vgain * (0.62f + 0.38f * k32_expf(-2.6f * t));
+            if (i < att) env *= (float)i * (1.0f / (float)att);
+            if (i + rel > n) env *= (float)(n - i) * (1.0f / (float)rel);
+            g_mix[i] = lp * env * 0.92f;
+
+            ph_a += inc_a; if (ph_a >= 1.0f) ph_a -= 1.0f;
+            ph_b += inc_b; if (ph_b >= 1.0f) ph_b -= 1.0f;
+            ph_sub += inc_s; if (ph_sub >= 1.0f) ph_sub -= 1.0f;
+        }
+    } else {
+        /* Hammond drawbar organ: 1x + 2x + 3x + 4x + 6x + percussive key-click */
+        float ph1 = 0.0f, ph2 = 0.0f, ph3 = 0.0f, ph4 = 0.0f, ph6 = 0.0f;
+        float inc1 = f0 * inv_sr;
+        float inc2 = (f0 * 2.0f < nyq) ? (f0 * 2.0f * inv_sr) : 0.0f;
+        float inc3 = (f0 * 3.0f < nyq) ? (f0 * 3.0f * inv_sr) : 0.0f;
+        float inc4 = (f0 * 4.0f < nyq) ? (f0 * 4.0f * inv_sr) : 0.0f;
+        float inc6 = (f0 * 6.0f < nyq) ? (f0 * 6.0f * inv_sr) : 0.0f;
+        uint32_t att = 55u;
+        uint32_t rel = 660u;
+        float prev_n = 0.0f;
+
+        for (uint32_t i = 0u; i < n; i++) {
+            float t = (float)i * inv_sr;
+            float s = 0.55f * fast_sin01(ph1);
+            if (inc2 > 0.0f) s += 0.36f * fast_sin01(ph2);
+            if (inc3 > 0.0f) s += (0.22f + 0.18f * k32_expf(-32.0f * t)) * fast_sin01(ph3);
+            if (inc4 > 0.0f) s += 0.18f * fast_sin01(ph4);
+            if (inc6 > 0.0f) s += 0.09f * fast_sin01(ph6);
+
+            /* Crisp 4 ms Hammond key-click transient */
+            if (i < 96u) {
+                float rn = rand_bipolar();
+                float click = (rn - prev_n) * (1.0f - (float)i * (1.0f / 96.0f));
+                prev_n = rn;
+                s += 0.24f * click;
+            }
+
+            float env = vgain;
+            if (i < att) env *= (float)i * (1.0f / (float)att);
+            if (i + rel > n) env *= (float)(n - i) * (1.0f / (float)rel);
+            g_mix[i] = s * env * 0.78f;
+
+            ph1 += inc1; if (ph1 >= 1.0f) ph1 -= 1.0f;
+            ph2 += inc2; if (ph2 >= 1.0f) ph2 -= 1.0f;
+            ph3 += inc3; if (ph3 >= 1.0f) ph3 -= 1.0f;
+            ph4 += inc4; if (ph4 >= 1.0f) ph4 -= 1.0f;
+            ph6 += inc6; if (ph6 >= 1.0f) ph6 -= 1.0f;
+        }
+    }
+
+    finalize_pcm(n, 0.90f);
+    int32_t synth_ms = (int32_t)(k32_time_ms() - t_start);
+    int32_t audio_rc = k32_audio_play(g_pcm, n, SYNTH_RATE, 95u);
+
+    char note_buf[5];
+    (void)ag_midi_note_name(midi, note_buf);
+    const char* pname = ag_keys_preset_name(preset);
+
+    g_hist_seq++;
+    g_play_count++;
+    g_keys_count++;
+    if (source == SRC_PLAYER) g_player_count++;
+    else g_coach_count++;
+
+    hist_entry_t entry;
+    entry.seq = g_hist_seq;
+    entry.strum_seq = dev_seq;
+    entry.source = source;
+    entry.instrument = INST_KEYS;
+    entry.calibrated = g_calibrated;
+    entry.fret = 0u;
+    entry.pressed_mask = 0u;
+    entry.strings_mask = 0u;
+    for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) entry.frets[s] = -1;
+    entry.vel = vel;
+    entry.meta_a = midi;
+    entry.meta_b = preset;
+    entry.stagger_ms = dur_ms;
+    entry.x_mm = 0;
+    entry.latency_ms = synth_ms;
+    entry.synth_ms = synth_ms;
+    entry.audio_rc = audio_rc;
+    entry.samples = n;
+    entry.t_atom_ms = t_dev_ms;
+    entry.t_mosaico_ms = 0;
+    entry.t_synth_ms = t_start;
+    scopy(entry.origin, sizeof entry.origin, origin);
+    scopy(entry.chord, sizeof entry.chord, note_buf);
+    push_history(&entry);
+    if (out_entry) *out_entry = entry;
+
+    g_last_play_seq = dev_seq ? dev_seq : g_hist_seq;
+    g_last_play_inst = INST_KEYS;
+    g_last_audio_rc = audio_rc;
+    g_last_audio_samples = n;
+    g_last_synth_ms = synth_ms;
+    g_last_play_rx_ms = t_start;
+    scopy(g_last_play_src, sizeof g_last_play_src, origin);
+    {
+        str_builder_t nb;
+        sb_init(&nb, g_last_play_notes, sizeof g_last_play_notes);
+        sb_str(&nb, note_buf); sb_ch(&nb, ':'); sb_freq1(&nb, f0);
+        sb_str(&nb, "Hz("); sb_str(&nb, pname); sb_ch(&nb, ')');
+    }
+
+    str_builder_t lg;
+    sb_init(&lg, g_log_buf, sizeof g_log_buf);
+    sb_str(&lg, "[synth] t="); sb_i64(&lg, t_start); sb_str(&lg, "ms");
+    sb_str(&lg, " ev=keys instrument=keys source="); sb_str(&lg, source == SRC_PLAYER ? "player" : "coach");
+    sb_str(&lg, " seq="); sb_u64(&lg, dev_seq ? dev_seq : g_hist_seq);
+    sb_str(&lg, " midi="); sb_u64(&lg, midi);
+    sb_str(&lg, " note="); sb_str(&lg, note_buf);
+    sb_str(&lg, " freq="); sb_freq1(&lg, f0); sb_str(&lg, "Hz");
+    sb_str(&lg, " preset="); sb_str(&lg, pname);
+    sb_str(&lg, " vel="); sb_u64(&lg, vel);
+    sb_str(&lg, " dur="); sb_u64(&lg, dur_ms); sb_str(&lg, "ms");
+    sb_str(&lg, " samples="); sb_u64(&lg, n);
+    sb_str(&lg, " synth_ms="); sb_i64(&lg, synth_ms);
+    sb_str(&lg, " audio_rc="); sb_i64(&lg, audio_rc);
+    k32_log(lg.buf, lg.len);
+
+    return audio_rc;
+}
+
+/* ---- 4. Drums: Punchy 8-pad analog drum kit -------------------------- */
+
+static int32_t play_drum(uint8_t source, const char* origin, uint32_t dev_seq,
+                         uint8_t pad, uint8_t vel, int64_t t_dev_ms,
+                         hist_entry_t* out_entry) {
+    if (pad >= AG_DRUM_NUM_PADS) pad = AG_DRUM_KICK;
+    vel = ag_clamp_vel(vel);
+
+    int64_t t_start = k32_time_ms();
+    float vgain = 0.35f + 0.65f * ((float)vel / 100.0f);
+    const float inv_sr = 1.0f / (float)SYNTH_RATE;
+    uint32_t n = 4851u;
+
+    if (pad == AG_DRUM_KICK) {
+        /* Kick: pitch-swept sine 155 -> 46 Hz + beater click (~220 ms) */
+        n = 4851u;
+        float ph = 0.0f, ph_c = 0.0f;
+        for (uint32_t i = 0u; i < n; i++) {
+            float t = (float)i * inv_sr;
+            float freq = 46.0f + 109.0f * k32_expf(-36.0f * t);
+            float body = fast_sin01(ph) * k32_expf(-13.5f * t);
+            float click = (i < 160u) ? (0.45f * (fast_sin01(ph_c) + 0.5f * rand_bipolar()) * k32_expf(-320.0f * t)) : 0.0f;
+            float s = (1.15f * body + click) * vgain;
+            if (i + 180u > n) s *= (float)(n - i) * (1.0f / 180.0f);
+            g_mix[i] = s;
+            ph += freq * inv_sr; if (ph >= 1.0f) ph -= 1.0f;
+            ph_c += 1750.0f * inv_sr; if (ph_c >= 1.0f) ph_c -= 1.0f;
+        }
+    } else if (pad == AG_DRUM_SNARE) {
+        /* Snare: 195 Hz shell body + snappy bandpass snare wire burst (~180 ms) */
+        n = 3969u;
+        float ph = 0.0f, x_prev = 0.0f, hp = 0.0f, lp = 0.0f;
+        for (uint32_t i = 0u; i < n; i++) {
+            float t = (float)i * inv_sr;
+            float freq = 185.0f + 42.0f * k32_expf(-40.0f * t);
+            float body = 0.72f * fast_sin01(ph) * k32_expf(-24.0f * t);
+            float rn = rand_bipolar();
+            hp = (rn - x_prev) + 0.55f * hp;
+            x_prev = rn;
+            lp = 0.65f * hp + 0.35f * lp;
+            float wires = 0.78f * lp * k32_expf(-16.5f * t);
+            float s = (body + wires) * vgain;
+            if (i + 140u > n) s *= (float)(n - i) * (1.0f / 140.0f);
+            g_mix[i] = s;
+            ph += freq * inv_sr; if (ph >= 1.0f) ph -= 1.0f;
+        }
+    } else if (pad == AG_DRUM_CHH || pad == AG_DRUM_OHH) {
+        /* Hi-Hats: metallic inharmonic partials + crisp high-pass noise */
+        int is_open = (pad == AG_DRUM_OHH);
+        n = is_open ? 5292u : 992u;   /* 240 ms vs 45 ms */
+        float dec = is_open ? 11.5f : 74.0f;
+        float p1 = 0.0f, p2 = 0.0f, p3 = 0.0f, p4 = 0.0f;
+        float x_prev = 0.0f, hp1 = 0.0f, hp1_prev = 0.0f, hp2 = 0.0f;
+        for (uint32_t i = 0u; i < n; i++) {
+            float t = (float)i * inv_sr;
+            float rn = rand_bipolar();
+            hp1 = (rn - x_prev) + 0.70f * hp1;
+            x_prev = rn;
+            hp2 = (hp1 - hp1_prev) + 0.55f * hp2;
+            hp1_prev = hp1;
+
+            float metal = 0.25f * ((p1 < 0.5f ? 1.0f : -1.0f) +
+                                   (p2 < 0.5f ? 1.0f : -1.0f) +
+                                   (p3 < 0.5f ? 1.0f : -1.0f) +
+                                   (p4 < 0.5f ? 1.0f : -1.0f));
+            float env = k32_expf(-dec * t) * vgain * (is_open ? 0.62f : 0.72f);
+            if (i + 120u > n) env *= (float)(n - i) * (1.0f / 120.0f);
+            g_mix[i] = (0.55f * hp2 + 0.35f * metal) * env;
+
+            p1 += 3310.0f * inv_sr; if (p1 >= 1.0f) p1 -= 1.0f;
+            p2 += 4870.0f * inv_sr; if (p2 >= 1.0f) p2 -= 1.0f;
+            p3 += 6230.0f * inv_sr; if (p3 >= 1.0f) p3 -= 1.0f;
+            p4 += 7910.0f * inv_sr; if (p4 >= 1.0f) p4 -= 1.0f;
+        }
+    } else if (pad == AG_DRUM_CLAP) {
+        /* Hand Clap: 3 micro-staggered 10 ms bursts + 140 ms bandpass tail */
+        n = 3969u;   /* ~180 ms */
+        float x_prev = 0.0f, hp = 0.0f, lp = 0.0f;
+        for (uint32_t i = 0u; i < n; i++) {
+            float t = (float)i * inv_sr;
+            float rn = rand_bipolar();
+            hp = (rn - x_prev) + 0.62f * hp;
+            x_prev = rn;
+            lp = 0.52f * hp + 0.48f * lp;
+
+            float env = 0.0f;
+            if (t < 0.010f) env = k32_expf(-220.0f * t);
+            else if (t < 0.020f) env = 0.92f * k32_expf(-220.0f * (t - 0.010f));
+            else if (t < 0.030f) env = 0.95f * k32_expf(-220.0f * (t - 0.020f));
+            else env = 0.88f * k32_expf(-20.0f * (t - 0.030f));
+
+            float s = lp * env * vgain * 1.05f;
+            if (i + 150u > n) s *= (float)(n - i) * (1.0f / 150.0f);
+            g_mix[i] = s;
+        }
+    } else if (pad == AG_DRUM_TOM_HI || pad == AG_DRUM_TOM_LO) {
+        /* High Tom (250 -> 135 Hz, ~220 ms) & Low Tom (145 -> 78 Hz, ~280 ms) */
+        int is_hi = (pad == AG_DRUM_TOM_HI);
+        n = is_hi ? 4851u : 6174u;
+        float f_end = is_hi ? 135.0f : 78.0f;
+        float f_span = is_hi ? 115.0f : 67.0f;
+        float f_k = is_hi ? 22.0f : 18.0f;
+        float a_k = is_hi ? 12.0f : 9.2f;
+        float ph = 0.0f, ph2 = 0.0f;
+        for (uint32_t i = 0u; i < n; i++) {
+            float t = (float)i * inv_sr;
+            float freq = f_end + f_span * k32_expf(-f_k * t);
+            float body = (fast_sin01(ph) + 0.22f * fast_sin01(ph2)) * k32_expf(-a_k * t);
+            float stick = (i < 110u) ? (0.35f * rand_bipolar() * k32_expf(-380.0f * t)) : 0.0f;
+            float s = (body + stick) * vgain * 0.95f;
+            if (i + 200u > n) s *= (float)(n - i) * (1.0f / 200.0f);
+            g_mix[i] = s;
+            ph += freq * inv_sr; if (ph >= 1.0f) ph -= 1.0f;
+            ph2 += (freq * 1.52f) * inv_sr; if (ph2 >= 1.0f) ph2 -= 1.0f;
+        }
+    } else {
+        /* Crash Cymbal: bright metallic shimmer + noise (~550 ms) */
+        n = 12127u;
+        float p1 = 0.0f, p2 = 0.0f, p3 = 0.0f, p4 = 0.0f, p5 = 0.0f;
+        float x_prev = 0.0f, hp1 = 0.0f, hp1_prev = 0.0f, hp2 = 0.0f;
+        for (uint32_t i = 0u; i < n; i++) {
+            float t = (float)i * inv_sr;
+            float rn = rand_bipolar();
+            hp1 = (rn - x_prev) + 0.66f * hp1;
+            x_prev = rn;
+            hp2 = (hp1 - hp1_prev) + 0.48f * hp2;
+            hp1_prev = hp1;
+
+            float shimmer = 0.22f * (fast_sin01(p1) + fast_sin01(p2) + fast_sin01(p3) +
+                                     fast_sin01(p4) + fast_sin01(p5));
+            float env = k32_expf(-5.2f * t) * vgain * 0.72f;
+            if (i < 110u) env *= (float)i * (1.0f / 110.0f);
+            if (i + 800u > n) env *= (float)(n - i) * (1.0f / 800.0f);
+            g_mix[i] = (0.58f * hp2 + 0.42f * shimmer) * env;
+
+            p1 += 2410.0f * inv_sr; if (p1 >= 1.0f) p1 -= 1.0f;
+            p2 += 3570.0f * inv_sr; if (p2 >= 1.0f) p2 -= 1.0f;
+            p3 += 4930.0f * inv_sr; if (p3 >= 1.0f) p3 -= 1.0f;
+            p4 += 6410.0f * inv_sr; if (p4 >= 1.0f) p4 -= 1.0f;
+            p5 += 8290.0f * inv_sr; if (p5 >= 1.0f) p5 -= 1.0f;
+        }
+    }
+
+    finalize_pcm(n, 0.95f);
+    int32_t synth_ms = (int32_t)(k32_time_ms() - t_start);
+    int32_t audio_rc = k32_audio_play(g_pcm, n, SYNTH_RATE, 100u);
+
+    const char* dname = ag_drum_name(pad);
+
+    g_hist_seq++;
+    g_play_count++;
+    g_drums_count++;
+    if (source == SRC_PLAYER) g_player_count++;
+    else g_coach_count++;
+
+    hist_entry_t entry;
+    entry.seq = g_hist_seq;
+    entry.strum_seq = dev_seq;
+    entry.source = source;
+    entry.instrument = INST_DRUMS;
+    entry.calibrated = g_calibrated;
+    entry.fret = 0u;
+    entry.pressed_mask = 0u;
+    entry.strings_mask = 0u;
+    for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) entry.frets[s] = -1;
+    entry.vel = vel;
+    entry.meta_a = pad;
+    entry.meta_b = 0u;
+    entry.stagger_ms = (uint16_t)((n * 1000u) / SYNTH_RATE);
+    entry.x_mm = 0;
+    entry.latency_ms = synth_ms;
+    entry.synth_ms = synth_ms;
+    entry.audio_rc = audio_rc;
+    entry.samples = n;
+    entry.t_atom_ms = t_dev_ms;
+    entry.t_mosaico_ms = 0;
+    entry.t_synth_ms = t_start;
+    scopy(entry.origin, sizeof entry.origin, origin);
+    scopy(entry.chord, sizeof entry.chord, dname);
+    push_history(&entry);
+    if (out_entry) *out_entry = entry;
+
+    g_last_play_seq = dev_seq ? dev_seq : g_hist_seq;
+    g_last_play_inst = INST_DRUMS;
+    g_last_audio_rc = audio_rc;
+    g_last_audio_samples = n;
+    g_last_synth_ms = synth_ms;
+    g_last_play_rx_ms = t_start;
+    scopy(g_last_play_src, sizeof g_last_play_src, origin);
+    scopy(g_last_play_notes, sizeof g_last_play_notes, dname);
+
+    str_builder_t lg;
+    sb_init(&lg, g_log_buf, sizeof g_log_buf);
+    sb_str(&lg, "[synth] t="); sb_i64(&lg, t_start); sb_str(&lg, "ms");
+    sb_str(&lg, " ev=drums instrument=drums source="); sb_str(&lg, source == SRC_PLAYER ? "player" : "coach");
+    sb_str(&lg, " seq="); sb_u64(&lg, dev_seq ? dev_seq : g_hist_seq);
+    sb_str(&lg, " pad="); sb_u64(&lg, pad); sb_ch(&lg, '('); sb_str(&lg, dname); sb_ch(&lg, ')');
+    sb_str(&lg, " vel="); sb_u64(&lg, vel);
+    sb_str(&lg, " samples="); sb_u64(&lg, n);
+    sb_str(&lg, " synth_ms="); sb_i64(&lg, synth_ms);
+    sb_str(&lg, " audio_rc="); sb_i64(&lg, audio_rc);
+    k32_log(lg.buf, lg.len);
+
+    return audio_rc;
 }
 
 static int32_t play_chime(int is_reset, uint32_t* out_samples) {
@@ -798,10 +1383,22 @@ static void enqueue_coach_step(const coach_step_t* step) {
 static void format_hist_entry_fields(str_builder_t* out, const hist_entry_t* e) {
     sb_str(out, "\"seq\":"); sb_u64(out, e->seq);
     sb_str(out, ",\"strum_seq\":"); sb_u64(out, e->strum_seq);
-    sb_str(out, ",\"source\":\""); sb_str(out, e->source == SRC_PLAYER ? "player" : "coach");
+    sb_str(out, ",\"instrument\":\""); sb_str(out, inst_name(e->instrument));
+    sb_str(out, "\",\"source\":\""); sb_str(out, e->source == SRC_PLAYER ? "player" : "coach");
     sb_str(out, "\",\"origin\":\""); sb_str(out, e->origin);
     sb_str(out, "\",\"chord\":\""); sb_str(out, e->chord);
-    sb_str(out, "\",\"t_atom_ms\":"); sb_i64(out, e->t_atom_ms);
+    sb_str(out, "\",\"vel\":"); sb_u64(out, e->vel);
+    if (e->instrument == INST_SHAKER) {
+        sb_str(out, ",\"accent\":"); sb_u64(out, e->meta_a);
+    } else if (e->instrument == INST_KEYS) {
+        sb_str(out, ",\"midi\":"); sb_u64(out, e->meta_a);
+        sb_str(out, ",\"preset\":\""); sb_str(out, ag_keys_preset_name(e->meta_b)); sb_ch(out, '"');
+        sb_str(out, ",\"dur_ms\":"); sb_u64(out, e->stagger_ms);
+    } else if (e->instrument == INST_DRUMS) {
+        sb_str(out, ",\"pad\":"); sb_u64(out, e->meta_a);
+        sb_str(out, ",\"drum\":\""); sb_str(out, ag_drum_name(e->meta_a)); sb_ch(out, '"');
+    }
+    sb_str(out, ",\"t_atom_ms\":"); sb_i64(out, e->t_atom_ms);
     sb_str(out, ",\"t_mosaico_ms\":"); sb_i64(out, e->t_mosaico_ms);
     sb_str(out, ",\"t_synth_ms\":"); sb_i64(out, e->t_synth_ms);
     sb_str(out, ",\"latency_ms\":"); sb_i64(out, e->latency_ms);
@@ -826,23 +1423,31 @@ static void format_hist_entry_fields(str_builder_t* out, const hist_entry_t* e) 
     }
 
     sb_str(out, "],\"notes\":[");
-    first = 1;
-    for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
-        if (e->frets[s] < 0) continue;
-        if (!first) sb_ch(out, ',');
-        first = 0;
-        char note[5];
-        (void)ag_note_name(s, (uint32_t)e->frets[s], note);
-        sb_ch(out, '"'); sb_str(out, note); sb_ch(out, '"');
+    if (e->instrument == INST_KEYS) {
+        sb_ch(out, '"'); sb_str(out, e->chord); sb_ch(out, '"');
+    } else if (e->instrument == INST_GUITAR) {
+        first = 1;
+        for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
+            if (e->frets[s] < 0) continue;
+            if (!first) sb_ch(out, ',');
+            first = 0;
+            char note[5];
+            (void)ag_note_name(s, (uint32_t)e->frets[s], note);
+            sb_ch(out, '"'); sb_str(out, note); sb_ch(out, '"');
+        }
     }
 
     sb_str(out, "],\"freqs_hz\":[");
-    first = 1;
-    for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
-        if (e->frets[s] < 0) continue;
-        if (!first) sb_ch(out, ',');
-        first = 0;
-        sb_freq1(out, ag_string_freq_hz(s, (uint32_t)e->frets[s]));
+    if (e->instrument == INST_KEYS) {
+        sb_freq1(out, ag_midi_freq_hz(e->meta_a));
+    } else if (e->instrument == INST_GUITAR) {
+        first = 1;
+        for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
+            if (e->frets[s] < 0) continue;
+            if (!first) sb_ch(out, ',');
+            first = 0;
+            sb_freq1(out, ag_string_freq_hz(s, (uint32_t)e->frets[s]));
+        }
     }
 
     sb_str(out, "],\"x_mm\":"); sb_i64(out, e->x_mm);
@@ -868,9 +1473,8 @@ K32_EXPORT("k32_init") int32_t k32_init(void) {
     sb_init(&lg, g_log_buf, sizeof g_log_buf);
     sb_str(&lg, "[synth] t="); sb_i64(&lg, now); sb_str(&lg, "ms");
     sb_str(&lg, " ev=init rate="); sb_u64(&lg, SYNTH_RATE);
-    sb_str(&lg, " strum_samples="); sb_u64(&lg, SYNTH_SAMPLES);
-    sb_str(&lg, " hist_cap="); sb_u64(&lg, HIST_CAP);
-    sb_str(&lg, " topics=control,state,strum,play");
+    sb_str(&lg, " instruments=guitar,shaker,keys,drums hist_cap="); sb_u64(&lg, HIST_CAP);
+    sb_str(&lg, " topics=control,state,strum,play,shaker,keys,drums");
     k32_log(lg.buf, lg.len);
     return 0;
 }
@@ -987,7 +1591,7 @@ K32_EXPORT("k32_event") int32_t k32_event(uint32_t topic_ptr, uint32_t topic_len
         return 0;
     }
 
-    /* 3. airguitar.play (latched strum from ESP-Mosaico) */
+    /* 3. airguitar.play (latched guitar strum from ESP-Mosaico) */
     if (ag_topic_eq(topic, topic_len, AG_TOPIC_PLAY)) {
         ag_play_msg_t p;
         if (!ag_decode_play(data, data_len, &p)) return 0;
@@ -1019,7 +1623,7 @@ K32_EXPORT("k32_event") int32_t k32_event(uint32_t topic_ptr, uint32_t topic_len
         return 0;
     }
 
-    /* 4. airguitar.strum (direct strum trigger from AtomS3 Lite) */
+    /* 4. airguitar.strum (direct guitar strum trigger) */
     if (ag_topic_eq(topic, topic_len, AG_TOPIC_STRUM)) {
         ag_strum_msg_t s;
         if (!ag_decode_strum(data, data_len, &s)) return 0;
@@ -1048,6 +1652,30 @@ K32_EXPORT("k32_event") int32_t k32_event(uint32_t topic_ptr, uint32_t topic_len
         return 0;
     }
 
+    /* 5. airguitar.shaker (Atom egg-shaker) */
+    if (ag_topic_eq(topic, topic_len, AG_TOPIC_SHAKER)) {
+        ag_shaker_msg_t sh;
+        if (!ag_decode_shaker(data, data_len, &sh)) return 0;
+        (void)play_shaker(SRC_PLAYER, "shaker", sh.seq, sh.vel, sh.accent, sh.t_dev_ms, 0);
+        return 0;
+    }
+
+    /* 6. airguitar.keys (Cardputer chromatic keys) */
+    if (ag_topic_eq(topic, topic_len, AG_TOPIC_KEYS)) {
+        ag_keys_msg_t ky;
+        if (!ag_decode_keys(data, data_len, &ky)) return 0;
+        (void)play_keys(SRC_PLAYER, "keys", ky.seq, ky.midi, ky.vel, ky.preset, ky.dur_ms, ky.t_dev_ms, 0);
+        return 0;
+    }
+
+    /* 7. airguitar.drums (Cardputer Adv 8-pad drums) */
+    if (ag_topic_eq(topic, topic_len, AG_TOPIC_DRUMS)) {
+        ag_drums_msg_t dr;
+        if (!ag_decode_drums(data, data_len, &dr)) return 0;
+        (void)play_drum(SRC_PLAYER, "drums", dr.seq, dr.pad, dr.vel, dr.t_dev_ms, 0);
+        return 0;
+    }
+
     return 0;
 }
 
@@ -1068,6 +1696,20 @@ static const char* find_http_body(const char* r, const char* end, uint32_t* out_
     return end;
 }
 
+static int32_t send_entry_resp(int32_t rc, const hist_entry_t* entry) {
+    str_builder_t out;
+    sb_init(&out, g_out_buf, sizeof g_out_buf);
+    sb_str(&out, "{\"ok\":"); sb_str(&out, rc >= 0 ? "true" : "false");
+    sb_ch(&out, ',');
+    format_hist_entry_fields(&out, entry);
+    sb_str(&out, "}\n");
+    int32_t status = rc >= 0 ? 200 : 503;
+    k32_resp_begin(status, "application/json", 16u);
+    k32_resp_write(out.buf, out.len);
+    k32_resp_end();
+    return status;
+}
+
 K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
     const char* r = (const char*)(uintptr_t)ptr;
     const char* end = r + len;
@@ -1084,11 +1726,12 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
     uint32_t body_len = 0u;
     const char* body = find_http_body(r, end, &body_len);
 
-    /* GET /history?limit=20&since_seq=0&source=player|coach|all */
+    /* GET /history?limit=20&since_seq=0&source=player|coach|all&instrument=all|guitar|shaker|keys|drums */
     if (path_eq(uri, path_len, "/history")) {
         uint32_t limit = 20u;
         uint32_t since_seq = 0u;
-        int want_source = -1; /* -1=all, 0=player, 1=coach */
+        int want_source = -1;
+        int want_inst = -1;
 
         if (qmark < uri_end) {
             (void)parse_query_u32(qmark, uri_end, "limit", &limit);
@@ -1099,10 +1742,15 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
                 if (str_eq_ci(sv, sl, "player")) want_source = (int)SRC_PLAYER;
                 else if (str_eq_ci(sv, sl, "coach")) want_source = (int)SRC_COACH;
             }
+            if (parse_query_str(qmark, uri_end, "instrument", &sv, &sl)) {
+                if (str_eq_ci(sv, sl, "guitar")) want_inst = (int)INST_GUITAR;
+                else if (str_eq_ci(sv, sl, "shaker")) want_inst = (int)INST_SHAKER;
+                else if (str_eq_ci(sv, sl, "keys")) want_inst = (int)INST_KEYS;
+                else if (str_eq_ci(sv, sl, "drums")) want_inst = (int)INST_DRUMS;
+            }
         }
         if (limit == 0u || limit > HIST_CAP) limit = HIST_CAP;
 
-        /* Collect matching indices in chronological order (oldest -> newest), keeping last `limit` */
         uint32_t matched[HIST_CAP];
         uint32_t mcount = 0u;
         uint32_t oldest = (g_hist_count == HIST_CAP) ? g_hist_write : 0u;
@@ -1111,6 +1759,7 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
             const hist_entry_t* e = &g_hist[idx];
             if (e->seq <= since_seq) continue;
             if (want_source >= 0 && (int)e->source != want_source) continue;
+            if (want_inst >= 0 && (int)e->instrument != want_inst) continue;
             matched[mcount++] = idx;
         }
         uint32_t start_m = mcount > limit ? (mcount - limit) : 0u;
@@ -1123,6 +1772,8 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
         sb_init(&out, g_out_buf, sizeof g_out_buf);
         sb_str(&out, "{\"ok\":true,\"pod\":\"airguitar-synth\",\"source_filter\":\"");
         sb_str(&out, src_filter_str);
+        sb_str(&out, "\",\"instrument_filter\":\"");
+        sb_str(&out, want_inst < 0 ? "all" : inst_name((uint8_t)want_inst));
         sb_str(&out, "\",\"uptime_ms\":"); sb_i64(&out, k32_time_ms());
         sb_str(&out, ",\"total_events\":"); sb_u64(&out, g_hist_seq);
         sb_str(&out, ",\"latest_seq\":"); sb_u64(&out, g_hist_seq);
@@ -1157,8 +1808,106 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
         return 200;
     }
 
-    /* POST/GET /play or /inject (Coach example sound injection) */
+    /* POST/GET /play or /inject (Coach / verifier sound injection across all 4 instruments) */
     if (path_eq(uri, path_len, "/play") || path_eq(uri, path_len, "/inject")) {
+        /* Detect instrument: explicit ?instrument= / {"instrument":...}, or implicit midi/pad/accent */
+        int target_inst = -1;
+        const char* iv = 0;
+        uint32_t il = 0u;
+        if ((qmark < uri_end && parse_query_str(qmark, uri_end, "instrument", &iv, &il)) ||
+            (body_len > 0u && json_get_str(body, body_len, "instrument", &iv, &il))) {
+            if (str_eq_ci(iv, il, "shaker")) target_inst = (int)INST_SHAKER;
+            else if (str_eq_ci(iv, il, "keys")) target_inst = (int)INST_KEYS;
+            else if (str_eq_ci(iv, il, "drums") || str_eq_ci(iv, il, "drum")) target_inst = (int)INST_DRUMS;
+            else if (str_eq_ci(iv, il, "guitar")) target_inst = (int)INST_GUITAR;
+        }
+
+        uint32_t tmp_u = 0u;
+        const char* tmp_s = 0;
+        uint32_t tmp_l = 0u;
+        int has_pad = (qmark < uri_end && parse_query_str(qmark, uri_end, "pad", &tmp_s, &tmp_l)) ||
+                      (body_len > 0u && (ag_json_get_u32(body, body_len, "pad", &tmp_u) ||
+                                         json_get_str(body, body_len, "pad", &tmp_s, &tmp_l)));
+        int has_midi = (qmark < uri_end && parse_query_u32(qmark, uri_end, "midi", &tmp_u)) ||
+                       (body_len > 0u && ag_json_get_u32(body, body_len, "midi", &tmp_u));
+        int has_accent = (qmark < uri_end && parse_query_u32(qmark, uri_end, "accent", &tmp_u)) ||
+                         (body_len > 0u && ag_json_get_u32(body, body_len, "accent", &tmp_u));
+
+        if (target_inst < 0) {
+            if (has_pad) target_inst = (int)INST_DRUMS;
+            else if (has_midi) target_inst = (int)INST_KEYS;
+            else if (has_accent) target_inst = (int)INST_SHAKER;
+            else target_inst = (int)INST_GUITAR;
+        }
+
+        uint32_t vel = 90u;
+        if (qmark < uri_end) {
+            if (!parse_query_u32(qmark, uri_end, "vel", &vel)) {
+                (void)parse_query_u32(qmark, uri_end, "volume", &vel);
+            }
+        }
+        if (body_len > 0u) {
+            if (ag_json_get_u32(body, body_len, "vel", &tmp_u)) vel = tmp_u;
+            else if (ag_json_get_u32(body, body_len, "volume", &tmp_u)) vel = tmp_u;
+        }
+
+        /* ---- Shaker injection ---- */
+        if (target_inst == (int)INST_SHAKER) {
+            uint32_t accent = 1u;
+            if (qmark < uri_end) (void)parse_query_u32(qmark, uri_end, "accent", &accent);
+            if (body_len > 0u && ag_json_get_u32(body, body_len, "accent", &tmp_u)) accent = tmp_u;
+            hist_entry_t entry;
+            int32_t rc = play_shaker(SRC_COACH, "coach-shaker", 0u, (uint8_t)vel, (uint8_t)accent, k32_time_ms(), &entry);
+            return send_entry_resp(rc, &entry);
+        }
+
+        /* ---- Keys injection ---- */
+        if (target_inst == (int)INST_KEYS) {
+            uint32_t midi = 60u;
+            uint32_t preset = AG_KEYS_PRESET_EPIANO;
+            uint32_t dur = AG_KEYS_DEFAULT_DUR;
+            if (qmark < uri_end) {
+                (void)parse_query_u32(qmark, uri_end, "midi", &midi);
+                if (!parse_query_u32(qmark, uri_end, "dur", &dur)) {
+                    (void)parse_query_u32(qmark, uri_end, "dur_ms", &dur);
+                }
+                if (parse_query_str(qmark, uri_end, "preset", &tmp_s, &tmp_l)) {
+                    (void)parse_keys_preset_str(tmp_s, tmp_l, &preset);
+                }
+            }
+            if (body_len > 0u) {
+                if (ag_json_get_u32(body, body_len, "midi", &tmp_u)) midi = tmp_u;
+                if (ag_json_get_u32(body, body_len, "dur", &tmp_u)) dur = tmp_u;
+                if (ag_json_get_u32(body, body_len, "dur_ms", &tmp_u)) dur = tmp_u;
+                if (ag_json_get_u32(body, body_len, "preset", &tmp_u)) preset = tmp_u;
+                else if (json_get_str(body, body_len, "preset", &tmp_s, &tmp_l)) {
+                    (void)parse_keys_preset_str(tmp_s, tmp_l, &preset);
+                }
+            }
+            hist_entry_t entry;
+            int32_t rc = play_keys(SRC_COACH, "coach-keys", 0u, (uint8_t)midi, (uint8_t)vel,
+                                   (uint8_t)preset, (uint16_t)dur, k32_time_ms(), &entry);
+            return send_entry_resp(rc, &entry);
+        }
+
+        /* ---- Drums injection ---- */
+        if (target_inst == (int)INST_DRUMS) {
+            uint32_t pad = AG_DRUM_KICK;
+            if (qmark < uri_end && parse_query_str(qmark, uri_end, "pad", &tmp_s, &tmp_l)) {
+                (void)parse_drum_pad_str(tmp_s, tmp_l, &pad);
+            }
+            if (body_len > 0u) {
+                if (ag_json_get_u32(body, body_len, "pad", &tmp_u)) pad = tmp_u;
+                else if (json_get_str(body, body_len, "pad", &tmp_s, &tmp_l)) {
+                    (void)parse_drum_pad_str(tmp_s, tmp_l, &pad);
+                }
+            }
+            hist_entry_t entry;
+            int32_t rc = play_drum(SRC_COACH, "coach-drums", 0u, (uint8_t)pad, (uint8_t)vel, k32_time_ms(), &entry);
+            return send_entry_resp(rc, &entry);
+        }
+
+        /* ---- Guitar injection (100% backward-compatible MCP coach contract) ---- */
         uint32_t stagger_ms = DEFAULT_STAGGER_MS;
         uint32_t volume_pct = 100u;
         uint32_t step_ms = 420u;
@@ -1171,18 +1920,16 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
             (void)parse_query_u32(qmark, uri_end, "step_ms", &step_ms);
         }
         if (body_len > 0u) {
-            uint32_t tmp = 0u;
-            if (ag_json_get_u32(body, body_len, "stagger_ms", &tmp)) stagger_ms = tmp;
-            if (ag_json_get_u32(body, body_len, "volume", &tmp)) volume_pct = tmp;
-            if (ag_json_get_u32(body, body_len, "volume_pct", &tmp)) volume_pct = tmp;
-            if (ag_json_get_u32(body, body_len, "step_ms", &tmp)) step_ms = tmp;
+            if (ag_json_get_u32(body, body_len, "stagger_ms", &tmp_u)) stagger_ms = tmp_u;
+            if (ag_json_get_u32(body, body_len, "volume", &tmp_u)) volume_pct = tmp_u;
+            if (ag_json_get_u32(body, body_len, "volume_pct", &tmp_u)) volume_pct = tmp_u;
+            if (ag_json_get_u32(body, body_len, "step_ms", &tmp_u)) step_ms = tmp_u;
         }
         if (stagger_ms > MAX_STAGGER_MS) stagger_ms = MAX_STAGGER_MS;
         if (volume_pct == 0u || volume_pct > 100u) volume_pct = 100u;
         if (step_ms < 120u) step_ms = 120u;
         if (step_ms > 1500u) step_ms = 1500u;
 
-        /* Check for multi-step sequence: ?sequence=Em,C,G,D or {"sequence":["Em","C","G","D"]} or {"notes":[...]} */
         const char* seq_ptr = 0;
         uint32_t seq_len = 0u;
         int has_seq = 0;
@@ -1196,7 +1943,6 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
         }
 
         if (has_seq && seq_len > 0u) {
-            /* Cancel any previous queued coach steps before starting a new sequence */
             g_coach_q_head = 0u;
             g_coach_q_len = 0u;
             int64_t now = k32_time_ms();
@@ -1262,7 +2008,6 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
             return status;
         }
 
-        /* Single chord / custom fingering / fret+strings / single string */
         int8_t frets[AG_NUM_STRINGS];
         for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) frets[s] = -1;
         char chord_lbl[12] = "";
@@ -1270,7 +2015,6 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
         uint8_t pressed_mask = AG_ALL_STRINGS_MASK;
         int resolved = 0;
 
-        /* 1) Named chord or note: ?chord=Em or {"chord":"Em"} or {"note":"A2"} */
         const char* cv = 0;
         uint32_t cl = 0u;
         if ((qmark < uri_end && (parse_query_str(qmark, uri_end, "chord", &cv, &cl) ||
@@ -1290,7 +2034,6 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
             resolved = 1;
         }
 
-        /* 2) Custom 6-string fingering: ?frets=0,2,2,0,0,0 or {"frets":[0,2,2,0,0,0]} */
         if (!resolved) {
             const char* fv = 0;
             uint32_t fl = 0u;
@@ -1311,7 +2054,6 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
             }
         }
 
-        /* 3) Single string + fret, or fret + strings/mask */
         if (!resolved) {
             uint32_t fret = 0u;
             uint32_t strings = AG_ALL_STRINGS_MASK;
@@ -1326,12 +2068,11 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
                 if (parse_query_u32(qmark, uri_end, "string", &single_str)) has_single = 1;
             }
             if (body_len > 0u) {
-                uint32_t tmp = 0u;
-                if (ag_json_get_u32(body, body_len, "fret", &tmp)) fret = tmp;
-                if (ag_json_get_u32(body, body_len, "strings", &tmp)) strings = tmp;
-                if (ag_json_get_u32(body, body_len, "strings_mask", &tmp)) strings = tmp;
-                if (ag_json_get_u32(body, body_len, "mask", &tmp)) strings = tmp;
-                if (ag_json_get_u32(body, body_len, "string", &tmp)) { single_str = tmp; has_single = 1; }
+                if (ag_json_get_u32(body, body_len, "fret", &tmp_u)) fret = tmp_u;
+                if (ag_json_get_u32(body, body_len, "strings", &tmp_u)) strings = tmp_u;
+                if (ag_json_get_u32(body, body_len, "strings_mask", &tmp_u)) strings = tmp_u;
+                if (ag_json_get_u32(body, body_len, "mask", &tmp_u)) strings = tmp_u;
+                if (ag_json_get_u32(body, body_len, "string", &tmp_u)) { single_str = tmp_u; has_single = 1; }
             }
             if (fret > AG_MAX_FRET) fret = AG_MAX_FRET;
             base_fret = (uint8_t)fret;
@@ -1354,18 +2095,7 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
                                       g_calibrated, base_fret, pressed_mask, frets,
                                       0, (uint16_t)stagger_ms, (uint8_t)volume_pct,
                                       now, now, &entry);
-
-        str_builder_t out;
-        sb_init(&out, g_out_buf, sizeof g_out_buf);
-        sb_str(&out, "{\"ok\":"); sb_str(&out, rc >= 0 ? "true" : "false");
-        sb_ch(&out, ',');
-        format_hist_entry_fields(&out, &entry);
-        sb_str(&out, "}\n");
-        int32_t status = rc >= 0 ? 200 : 503;
-        k32_resp_begin(status, "application/json", 16u);
-        k32_resp_write(out.buf, out.len);
-        k32_resp_end();
-        return status;
+        return send_entry_resp(rc, &entry);
     }
 
     /* POST/GET /test-strum?fret=0&strings=63 */
@@ -1398,7 +2128,7 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
         str_builder_t out;
         sb_init(&out, g_out_buf, sizeof g_out_buf);
         sb_str(&out, "{\"ok\":"); sb_str(&out, rc >= 0 ? "true" : "false");
-        sb_str(&out, ",\"fret\":"); sb_u64(&out, fret);
+        sb_str(&out, ",\"instrument\":\"guitar\",\"fret\":"); sb_u64(&out, fret);
         sb_str(&out, ",\"pressed_mask\":"); sb_u64(&out, strings);
         sb_str(&out, ",\"play_mask\":"); sb_u64(&out, play_mask);
         sb_str(&out, ",\"mode\":\""); sb_str(&out, mode);
@@ -1440,6 +2170,7 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
         str_builder_t out;
         sb_init(&out, g_out_buf, sizeof g_out_buf);
         sb_str(&out, "{\"ok\":true,\"pod\":\"airguitar-synth\"");
+        sb_str(&out, ",\"instruments\":[\"guitar\",\"shaker\",\"keys\",\"drums\"]");
         sb_str(&out, ",\"uptime_ms\":"); sb_i64(&out, k32_time_ms());
         sb_str(&out, ",\"calibrated\":"); sb_str(&out, g_calibrated ? "true" : "false");
         sb_str(&out, ",\"have_state\":"); sb_str(&out, g_have_state ? "true" : "false");
@@ -1457,12 +2188,17 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
         sb_str(&out, ",\"state\":"); sb_u64(&out, g_state_count);
         sb_str(&out, ",\"strum\":"); sb_u64(&out, g_strum_count);
         sb_str(&out, ",\"play\":"); sb_u64(&out, g_play_count);
+        sb_str(&out, ",\"guitar\":"); sb_u64(&out, g_guitar_count);
+        sb_str(&out, ",\"shaker\":"); sb_u64(&out, g_shaker_count);
+        sb_str(&out, ",\"keys\":"); sb_u64(&out, g_keys_count);
+        sb_str(&out, ",\"drums\":"); sb_u64(&out, g_drums_count);
         sb_str(&out, ",\"player\":"); sb_u64(&out, g_player_count);
         sb_str(&out, ",\"coach\":"); sb_u64(&out, g_coach_count);
         sb_str(&out, ",\"fallback\":"); sb_u64(&out, g_fallback_count);
         sb_str(&out, ",\"dedup\":"); sb_u64(&out, g_dedup_count);
         sb_str(&out, ",\"test_strum\":"); sb_u64(&out, g_test_strum_count);
-        sb_str(&out, "},\"last_play\":{\"src\":\""); sb_str(&out, g_last_play_src);
+        sb_str(&out, "},\"last_play\":{\"instrument\":\""); sb_str(&out, inst_name(g_last_play_inst));
+        sb_str(&out, "\",\"src\":\""); sb_str(&out, g_last_play_src);
         sb_str(&out, "\",\"seq\":"); sb_u64(&out, g_last_play_seq);
         sb_str(&out, ",\"fret\":"); sb_u64(&out, g_last_play_fret);
         sb_str(&out, ",\"pressed_mask\":"); sb_u64(&out, g_last_play_pressed_mask);

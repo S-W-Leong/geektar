@@ -65,6 +65,13 @@ def classify_topic(payload_str: str):
         return None
     if not isinstance(obj, dict):
         return None
+    inst = obj.get("inst")
+    if inst == "shaker":
+        return "airguitar.shaker"
+    if inst == "keys":
+        return "airguitar.keys"
+    if inst == "drums":
+        return "airguitar.drums"
     if "act" in obj:
         return "airguitar.control"
     if "t_atom" in obj and "t_mos" in obj:

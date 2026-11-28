@@ -31,6 +31,31 @@ extern "C" {
 #define AG_TOPIC_STATE_LEN    15u
 #define AG_TOPIC_PLAY         "airguitar.play"
 #define AG_TOPIC_PLAY_LEN     14u
+#define AG_TOPIC_SHAKER       "airguitar.shaker"
+#define AG_TOPIC_SHAKER_LEN   16u
+#define AG_TOPIC_KEYS         "airguitar.keys"
+#define AG_TOPIC_KEYS_LEN     14u
+#define AG_TOPIC_DRUMS        "airguitar.drums"
+#define AG_TOPIC_DRUMS_LEN    15u
+
+/* ---- Jam-band instrument constants ----------------------------------- */
+#define AG_MIDI_MIN           24u
+#define AG_MIDI_MAX           96u
+#define AG_KEYS_PRESET_EPIANO 0u
+#define AG_KEYS_PRESET_SYNTH  1u
+#define AG_KEYS_PRESET_ORGAN  2u
+#define AG_KEYS_NUM_PRESETS   3u
+#define AG_KEYS_DEFAULT_DUR   550u
+
+#define AG_DRUM_KICK          0u
+#define AG_DRUM_SNARE         1u
+#define AG_DRUM_CHH           2u
+#define AG_DRUM_OHH           3u
+#define AG_DRUM_CLAP          4u
+#define AG_DRUM_TOM_HI        5u
+#define AG_DRUM_TOM_LO        6u
+#define AG_DRUM_CRASH         7u
+#define AG_DRUM_NUM_PADS      8u
 
 /* ---- Control actions on airguitar.control ---------------------------- */
 #define AG_CTRL_CALIBRATE     1u  /* First click: lock reference position (fret=0, x_mm=0) */
@@ -443,6 +468,185 @@ static inline int ag_decode_play(const char* data, uint32_t len, ag_play_msg_t* 
     out->x_mm = (int32_t)x;
     out->t_atom_ms = t_atom;
     out->t_mosaico_ms = t_mos;
+    return 1;
+}
+
+/* ---- Jam-band instrument helpers & codecs ---------------------------- */
+
+/* Equal-temperament MIDI note frequency: 440 * 2^((midi - 69) / 12) without libm */
+static inline float ag_midi_freq_hz(uint32_t midi) {
+    if (midi > 127u) midi = 127u;
+    int32_t diff = (int32_t)midi - 69;
+    int32_t oct = 0;
+    while (diff >= 12) { diff -= 12; oct++; }
+    while (diff < 0)   { diff += 12; oct--; }
+    float f = 440.0f * AG_FRET_RATIO[(uint32_t)diff];
+    while (oct > 0) { f *= 2.0f; oct--; }
+    while (oct < 0) { f *= 0.5f; oct++; }
+    return f;
+}
+
+/* Format MIDI note number (e.g. 60 -> "C4", 69 -> "A4") into out[5]. */
+static inline uint32_t ag_midi_note_name(uint32_t midi, char out[5]) {
+    static const char* const pc[12] = {
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
+    };
+    if (midi > 127u) midi = 127u;
+    const char* n = pc[midi % 12u];
+    int32_t oct = (int32_t)(midi / 12u) - 1;
+    uint32_t pos = 0u;
+    out[pos++] = n[0];
+    if (n[1]) out[pos++] = n[1];
+    if (oct < 0) {
+        out[pos++] = '-';
+        oct = -oct;
+    }
+    out[pos++] = (char)('0' + (oct % 10));
+    out[pos] = '\0';
+    return pos;
+}
+
+static inline const char* ag_keys_preset_name(uint32_t preset) {
+    static const char* const names[AG_KEYS_NUM_PRESETS] = {
+        "epiano", "synth", "organ"
+    };
+    return preset < AG_KEYS_NUM_PRESETS ? names[preset] : "epiano";
+}
+
+static inline const char* ag_drum_name(uint32_t pad) {
+    static const char* const names[AG_DRUM_NUM_PADS] = {
+        "kick", "snare", "chh", "ohh", "clap", "tom_hi", "tom_lo", "crash"
+    };
+    return pad < AG_DRUM_NUM_PADS ? names[pad] : "kick";
+}
+
+/* Topic: airguitar.shaker */
+typedef struct {
+    uint32_t seq;      /* Monotonic shaker event seq */
+    uint8_t  vel;      /* 1..100 */
+    uint8_t  accent;   /* 0 = soft back-shake, 1 = accented forward-shake */
+    int64_t  t_dev_ms; /* k32_time_ms() on shaker device */
+} ag_shaker_msg_t;
+
+/* Topic: airguitar.keys */
+typedef struct {
+    uint32_t seq;      /* Monotonic keys event seq */
+    uint8_t  midi;     /* MIDI note 24..96 */
+    uint8_t  vel;      /* 1..100 */
+    uint8_t  preset;   /* 0=epiano, 1=synth, 2=organ */
+    uint16_t dur_ms;   /* Note duration ms (e.g. 450..750) */
+    int64_t  t_dev_ms; /* k32_time_ms() on keys device */
+} ag_keys_msg_t;
+
+/* Topic: airguitar.drums */
+typedef struct {
+    uint32_t seq;      /* Monotonic drums event seq */
+    uint8_t  pad;      /* 0..7 (AG_DRUM_*) */
+    uint8_t  vel;      /* 1..100 */
+    int64_t  t_dev_ms; /* k32_time_ms() on drums device */
+} ag_drums_msg_t;
+
+static inline uint8_t ag_clamp_vel(uint32_t v) {
+    if (v < 1u) return 1u;
+    if (v > 100u) return 100u;
+    return (uint8_t)v;
+}
+
+/* {"v":1,"inst":"shaker","seq":1,"vel":95,"accent":1,"t_dev":12345} */
+static inline uint32_t ag_encode_shaker(char* buf, uint32_t cap, const ag_shaker_msg_t* m) {
+    ag_writer_t w;
+    ag_w_init(&w, buf, cap);
+    ag_w_str(&w, "{\"v\":"); ag_w_u64(&w, AG_PROTO_VERSION);
+    ag_w_str(&w, ",\"inst\":\"shaker\",\"seq\":"); ag_w_u64(&w, m->seq);
+    ag_w_str(&w, ",\"vel\":");    ag_w_u64(&w, ag_clamp_vel(m->vel));
+    ag_w_str(&w, ",\"accent\":"); ag_w_u64(&w, m->accent ? 1u : 0u);
+    ag_w_str(&w, ",\"t_dev\":");  ag_w_i64(&w, m->t_dev_ms);
+    ag_w_ch(&w, '}');
+    return ag_w_finish(&w);
+}
+
+/* {"v":1,"inst":"keys","seq":1,"midi":60,"vel":90,"preset":0,"dur":550,"t_dev":12345} */
+static inline uint32_t ag_encode_keys(char* buf, uint32_t cap, const ag_keys_msg_t* m) {
+    uint32_t midi = m->midi;
+    if (midi < AG_MIDI_MIN) midi = AG_MIDI_MIN;
+    if (midi > AG_MIDI_MAX) midi = AG_MIDI_MAX;
+    uint32_t preset = m->preset < AG_KEYS_NUM_PRESETS ? m->preset : 0u;
+    uint32_t dur = m->dur_ms ? m->dur_ms : AG_KEYS_DEFAULT_DUR;
+    ag_writer_t w;
+    ag_w_init(&w, buf, cap);
+    ag_w_str(&w, "{\"v\":"); ag_w_u64(&w, AG_PROTO_VERSION);
+    ag_w_str(&w, ",\"inst\":\"keys\",\"seq\":"); ag_w_u64(&w, m->seq);
+    ag_w_str(&w, ",\"midi\":");   ag_w_u64(&w, midi);
+    ag_w_str(&w, ",\"vel\":");    ag_w_u64(&w, ag_clamp_vel(m->vel));
+    ag_w_str(&w, ",\"preset\":"); ag_w_u64(&w, preset);
+    ag_w_str(&w, ",\"dur\":");    ag_w_u64(&w, dur);
+    ag_w_str(&w, ",\"t_dev\":");  ag_w_i64(&w, m->t_dev_ms);
+    ag_w_ch(&w, '}');
+    return ag_w_finish(&w);
+}
+
+/* {"v":1,"inst":"drums","seq":1,"pad":0,"vel":100,"t_dev":12345} */
+static inline uint32_t ag_encode_drums(char* buf, uint32_t cap, const ag_drums_msg_t* m) {
+    uint32_t pad = m->pad < AG_DRUM_NUM_PADS ? m->pad : 0u;
+    ag_writer_t w;
+    ag_w_init(&w, buf, cap);
+    ag_w_str(&w, "{\"v\":"); ag_w_u64(&w, AG_PROTO_VERSION);
+    ag_w_str(&w, ",\"inst\":\"drums\",\"seq\":"); ag_w_u64(&w, m->seq);
+    ag_w_str(&w, ",\"pad\":");   ag_w_u64(&w, pad);
+    ag_w_str(&w, ",\"vel\":");   ag_w_u64(&w, ag_clamp_vel(m->vel));
+    ag_w_str(&w, ",\"t_dev\":"); ag_w_i64(&w, m->t_dev_ms);
+    ag_w_ch(&w, '}');
+    return ag_w_finish(&w);
+}
+
+static inline int ag_decode_shaker(const char* data, uint32_t len, ag_shaker_msg_t* out) {
+    if (!data || !out) return 0;
+    uint32_t seq = 0u, vel = 80u, accent = 1u;
+    int64_t t_dev = 0;
+    if (!ag_json_get_u32(data, len, "seq", &seq)) return 0;
+    if (!ag_json_get_u32(data, len, "vel", &vel)) return 0;
+    (void)ag_json_get_u32(data, len, "accent", &accent);
+    if (!ag_json_get_i64(data, len, "t_dev", &t_dev)) t_dev = 0;
+    out->seq = seq;
+    out->vel = ag_clamp_vel(vel);
+    out->accent = (uint8_t)(accent ? 1u : 0u);
+    out->t_dev_ms = t_dev;
+    return 1;
+}
+
+static inline int ag_decode_keys(const char* data, uint32_t len, ag_keys_msg_t* out) {
+    if (!data || !out) return 0;
+    uint32_t seq = 0u, midi = 60u, vel = 85u, preset = 0u, dur = AG_KEYS_DEFAULT_DUR;
+    int64_t t_dev = 0;
+    if (!ag_json_get_u32(data, len, "seq", &seq)) return 0;
+    if (!ag_json_get_u32(data, len, "midi", &midi)) return 0;
+    (void)ag_json_get_u32(data, len, "vel", &vel);
+    (void)ag_json_get_u32(data, len, "preset", &preset);
+    (void)ag_json_get_u32(data, len, "dur", &dur);
+    if (!ag_json_get_i64(data, len, "t_dev", &t_dev)) t_dev = 0;
+    if (midi < AG_MIDI_MIN) midi = AG_MIDI_MIN;
+    if (midi > AG_MIDI_MAX) midi = AG_MIDI_MAX;
+    out->seq = seq;
+    out->midi = (uint8_t)midi;
+    out->vel = ag_clamp_vel(vel);
+    out->preset = (uint8_t)(preset < AG_KEYS_NUM_PRESETS ? preset : 0u);
+    out->dur_ms = (uint16_t)(dur > 0u && dur <= 3000u ? dur : AG_KEYS_DEFAULT_DUR);
+    out->t_dev_ms = t_dev;
+    return 1;
+}
+
+static inline int ag_decode_drums(const char* data, uint32_t len, ag_drums_msg_t* out) {
+    if (!data || !out) return 0;
+    uint32_t seq = 0u, pad = 0u, vel = 90u;
+    int64_t t_dev = 0;
+    if (!ag_json_get_u32(data, len, "seq", &seq)) return 0;
+    if (!ag_json_get_u32(data, len, "pad", &pad)) return 0;
+    (void)ag_json_get_u32(data, len, "vel", &vel);
+    if (!ag_json_get_i64(data, len, "t_dev", &t_dev)) t_dev = 0;
+    out->seq = seq;
+    out->pad = (uint8_t)(pad < AG_DRUM_NUM_PADS ? pad : 0u);
+    out->vel = ag_clamp_vel(vel);
+    out->t_dev_ms = t_dev;
     return 1;
 }
 

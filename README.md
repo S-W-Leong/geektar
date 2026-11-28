@@ -1,6 +1,8 @@
-# Geektar — 3-Node kube32 Air Guitar + Agora Voice Coach
+# Geektar — 3-Node kube32 Air Guitar + Gemini 3.8 Live Voice Coach
 
-A distributed 3-node [kube32](https://github.com/arterialist/kube32) pocket air guitar built for the Physical AI Hackathon Malaysia (**Track 2: Best Innovation**, [team strategy](hackathon-strategy.md)). It combines an **ESP-Mosaico (ESP32-S31)** fretboard, a wireless **M5Stack AtomS3 Lite** strummer, a **macOS CoreAudio** Karplus-Strong guitar synthesizer, and an **Agora Conversational AI** coach connected to the synth over MCP.
+**Live Web Studio:** [https://geektar.vercel.app](https://geektar.vercel.app)
+
+A distributed 3-node [kube32](https://github.com/arterialist/kube32) pocket air guitar built for the Physical AI Hackathon Malaysia (**Track 2: Best Innovation**, [team strategy](hackathon-strategy.md)). It combines an **ESP-Mosaico (ESP32-S31)** fretboard, a wireless **M5Stack AtomS3 Lite** strummer, a **macOS CoreAudio** Karplus-Strong guitar synthesizer, a **Material 3 web studio** with a browser Karplus-Strong synth, and a **Gemini 3.8 Live Extended Thinking** voice coach connected over **MCP Streamable HTTP**.
 
 ## Architecture
 
@@ -19,11 +21,18 @@ A distributed 3-node [kube32](https://github.com/arterialist/kube32) pocket air 
                                          CoreAudio 48 kHz speakers
                                          GET /history & POST /play
                                                       ▲
-                                                      │ Geektar MCP adapter
-                                                      │ (start_practice /
-                                                      │  review_take)
+                                                      │ kube32 mcp (:8765) /
+                                                      │ Geektar Live Bridge (:8785)
                                                       ▼
-                                            [Agora Voice Coach]
+                                   [Geektar Web Studio (geektar.vercel.app)]
+                                    Material 3 UI + Web Audio Karplus-Strong
+                                    POST /api/live-token -> ephemeral token
+                                    POST /api/mcp        -> 6-tool MCP JSON-RPC 2.0
+                                                      │
+                                                      ▼
+                                   [Gemini 3.8 Live Extended Thinking (WS)]
+                                    16 kHz PCM in / 24 kHz PCM out + barge-in
+                                    NON_BLOCKING async MCP tool calls
 ```
 
 All cross-node events use compact ASCII JSON (`<= 160` bytes, under `K32_MAX_EVENT_BYTES = 200` for ESP-NOW & UDP bridging) defined in `pods/common/airguitar_proto.h`.
@@ -110,6 +119,32 @@ python3 scripts/airguitar_sse_bridge.py \
    - **Fast front-button hold (`>= 700 ms`):** unlocks Mosaico back to `WAIT FOR REF` (LED flashes **magenta**, then pulses **amber**) without adding any double-click delay to normal strumming — move Mosaico to your new starting position and click once to re-lock!
    - **Side hardware `RST` button on AtomS3 Lite:** hardware-reboots the ESP32-S3 (the side button is wired to `EN`/`RST`, not a GPIO), and `airguitar-strum` automatically emits an unlock `reset` event on boot so Mosaico returns to `WAIT FOR REF` automatically.
 
+## Gemini 3.8 Live Voice Coach & Web Practice Studio
+
+Open **[https://geektar.vercel.app](https://geektar.vercel.app)** to play immediately in the browser (interactive 6-string fretboard + Web Audio Karplus-Strong guitar synthesizer + hands-free voice coach), or connect it to your live local ESP-Mosaico / AtomS3 / macOS hardware bridge.
+
+### Vercel Serverless Endpoints (`web/api/`)
+
+- `GET /api/health` — reports active model (`models/gemini-3.8-live-extended-thinking`), `thinkingLevel: "low"`, 6 MCP tool names, key status, and upstream MCP status.
+- `POST /api/live-token` — mints a single-use Gemini Live ephemeral token (`v1alpha/auth_tokens`, valid 30 min, 2 min session-start window) and returns `{ token, wsUrl, model }` for direct browser `BidiGenerateContentConstrained` WebSocket audio streaming without ever exposing `GEMINI_API_KEY`.
+- `POST /api/mcp` — MCP Streamable HTTP (`JSON-RPC 2.0`: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) exposing the 6 canonical tools (`list_passages`, `start_practice`, `review_take`, `airguitar_read_notes`, `airguitar_play_example`, `get_live_state`). Forward to a live local hardware bridge by setting `GEEKTAR_UPSTREAM_MCP_URL` or sending request header `X-Geektar-Upstream`.
+- `GET /api/state` — standalone fretboard, take history, and passage snapshot.
+
+### Local Hardware Bridge (`scripts/geektar_live_bridge.py`)
+
+```sh
+# Start the local Gemini Live + MCP + SSE bridge connected to kube32 mcp (:8765) & synth (:17001)
+python3 scripts/geektar_live_bridge.py --port 8785
+```
+
+Then click the hardware pill in the web studio header (**Hardware & MCP**) and switch to **Local ESP-Mosaico bridge (`http://127.0.0.1:8785`)** or enter a `cloudflared` tunnel URL.
+
+### Local Frontend Development
+
+```sh
+cd web && npm install && npm run dev
+```
+
 ## Agora Voice Coach (MCP)
 
 The [Agora setup guide](docs/AGORA_SETUP.md) connects Agent Studio to a dedicated MCP adapter. It exposes `start_practice` to cue the selected score range and `review_take` to compare the learner's strums with the chord targets. The adapter uses the existing synth's `/play` and `/history` routes. The [coach prompt](docs/GEEKTAR_COACH_PROMPT.md) includes a one-bar retry the judges can play.
@@ -128,3 +163,23 @@ This exposes `airguitar_read_notes` (reads student strums/notes/frets/timings fr
 - **Strum (`airguitar-strum`):** `GET /status`, `POST /click`, `POST /calibrate`, `POST /strum`, `POST /long-press`, `POST /reset`
 - **Neck (`airguitar-neck`):** `GET /status`, `POST /calibrate` (`?action=reset`), `POST /sim?fret=<f>&strings=<mask>&x_mm=<mm>`
 - **Synth (`airguitar-synth`):** `GET /status`, `GET /history?limit=20&since_seq=0&source=player|coach|all`, `POST /play` (or `/inject`), `POST /test-strum?fret=<f>&strings=<mask>`
+
+## Live Jam Band (Audience Instruments)
+
+Audience members can dynamically join the cluster mid-song with additional ESP32 instruments, all mixed live into `airguitar-synth` on the Mac's 12-voice CoreAudio polyphonic mixer:
+
+| Pod | Target Board | Topic | Controls |
+| --- | --- | --- | --- |
+| `geektar-shaker` | AtomS3 Lite (`atoms3-lite`) | `airguitar.shaker` | Optional Grove I2C IMU shake detection (MPU6886/BMI270/QMI8658) + tactile GPIO 41 press/release egg-shaker (`GET /status`, `POST /shake?vel=90&accent=1`) |
+| `geektar-keys` | Cardputer (`cardputer`) | `airguitar.keys` | 2-octave chromatic keyboard (`z..m`, `q..i`), `-`/`=` octave shift, `Tab` preset (`epiano`/`synth`/`organ`), `Space` velocity accent (`GET /status`, `POST /note?midi=60&vel=90&preset=0`) |
+| `geektar-drums` | Cardputer Adv (`cardputer`) | `airguitar.drums` | 8-pad live drum kit (`KICK`, `SNARE`, `CHH`, `OHH`, `CLAP`, `TOM-HI`, `TOM-LO`, `CRASH`) + `Space` 110 BPM backing groove (`GET /status`, `POST /hit?pad=0&vel=100`) |
+
+```sh
+# Build all jam-band pods + combined and individual per-pod manifests
+make jam-band
+
+# Deploy all 3 together, or one audience member at a time:
+kubectl --context mosaico create -f build/geektar-shaker.yaml
+kubectl --context mosaico create -f build/geektar-keys.yaml
+kubectl --context mosaico create -f build/geektar-drums.yaml
+```

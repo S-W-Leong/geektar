@@ -125,7 +125,7 @@ metadata:
     role: synth
   annotations:
     kube32.io/wasm-base64: "@airguitar-synth.wasm"
-    kube32.io/event-topics: "airguitar.control,airguitar.state,airguitar.strum,airguitar.play"
+    kube32.io/event-topics: "airguitar.control,airguitar.state,airguitar.strum,airguitar.play,airguitar.shaker,airguitar.keys,airguitar.drums"
     kube32.io/tick-interval: "50ms"
     kube32.io/wasm-stack: "16Ki"
     kube32.io/execution-budget: "off"
@@ -172,7 +172,7 @@ metadata:
   name: airguitar
   namespace: default
   annotations:
-    kube32.io/event-stream: "/airguitar/events=airguitar.control,airguitar.strum,airguitar.state,airguitar.play"
+    kube32.io/event-stream: "/airguitar/events=airguitar.control,airguitar.strum,airguitar.state,airguitar.play,airguitar.shaker,airguitar.keys,airguitar.drums"
 spec:
   rules:
     - http:

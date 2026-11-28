@@ -1,0 +1,165 @@
+# Geektar Live Jam Band — Audience Instrument Pods
+#
+# Dynamically join the running Geektar cluster while guitar plays live!
+# All 3 instruments emit compact JSON events (< 100 B) synthesized together
+# into one polyphonic live mix on Mac CoreAudio by airguitar-synth.
+#
+# Build all jam-band pods & render manifests (combined + individual per-pod YAML):
+#   make jam-band
+#
+# Deploy all 3 together:
+#   kubectl --context mosaico create -f build/jam-band.yaml
+#
+# Or join one audience member at a time mid-demo:
+#   kubectl --context mosaico create -f build/geektar-shaker.yaml
+#   kubectl --context mosaico create -f build/geektar-keys.yaml
+#   kubectl --context mosaico create -f build/geektar-drums.yaml
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: geektar-shaker
+  namespace: default
+  labels:
+    app: geektar-jam
+    instrument: shaker
+  annotations:
+    kube32.io/wasm-base64: "@geektar-shaker.wasm"
+    kube32.io/wasm-stack: "2Ki"
+    kube32.io/tick-interval: "50ms"
+spec:
+  enableServiceLinks: false
+  nodeSelector:
+    kube32.io/board: atoms3-lite
+  containers:
+    - name: shaker
+      image: wasm://inline/geektar-shaker
+      ports:
+        - name: http
+          containerPort: 7000
+      env:
+        - name: BUTTON_PIN
+          value: "41"
+      resources:
+        requests:
+          memory: 4Ki
+          esp32.io/gpio-input-41: "1"
+          esp32.io/i2c-bus-0: "1"
+          hardware.kube32.io/led: "1"
+        limits:
+          memory: 4Ki
+      securityContext:
+        capabilities:
+          add: [CHANNEL_IPC, LED]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: geektar-shaker
+  namespace: default
+spec:
+  selector:
+    app: geektar-jam
+    instrument: shaker
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: geektar-keys
+  namespace: default
+  labels:
+    app: geektar-jam
+    instrument: keys
+  annotations:
+    kube32.io/wasm-base64: "@geektar-keys.wasm"
+    kube32.io/wasm-stack: "2Ki"
+    kube32.io/tick-interval: "50ms"
+spec:
+  enableServiceLinks: false
+  nodeSelector:
+    kube32.io/board: cardputer
+    # When running both Cardputer and Cardputer Adv, optionally pin by hostname or label:
+    # kubernetes.io/hostname: cardputer-keys
+  containers:
+    - name: keys
+      image: wasm://inline/geektar-keys
+      ports:
+        - name: http
+          containerPort: 7000
+      resources:
+        requests:
+          memory: 4Ki
+          hardware.kube32.io/tft-display: "1"
+          hardware.kube32.io/keyboard: "1"
+        limits:
+          memory: 4Ki
+      securityContext:
+        capabilities:
+          add: [CHANNEL_IPC, DISPLAY, KEYBOARD]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: geektar-keys
+  namespace: default
+spec:
+  selector:
+    app: geektar-jam
+    instrument: keys
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: geektar-drums
+  namespace: default
+  labels:
+    app: geektar-jam
+    instrument: drums
+  annotations:
+    kube32.io/wasm-base64: "@geektar-drums.wasm"
+    kube32.io/wasm-stack: "2Ki"
+    kube32.io/tick-interval: "50ms"
+spec:
+  enableServiceLinks: false
+  nodeSelector:
+    kube32.io/board: cardputer
+    # When running both Cardputer and Cardputer Adv, optionally pin by hostname or label:
+    # kubernetes.io/hostname: cardputer-drums
+  containers:
+    - name: drums
+      image: wasm://inline/geektar-drums
+      ports:
+        - name: http
+          containerPort: 7000
+      resources:
+        requests:
+          memory: 4Ki
+          hardware.kube32.io/tft-display: "1"
+          hardware.kube32.io/keyboard: "1"
+        limits:
+          memory: 4Ki
+      securityContext:
+        capabilities:
+          add: [CHANNEL_IPC, DISPLAY, KEYBOARD]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: geektar-drums
+  namespace: default
+spec:
+  selector:
+    app: geektar-jam
+    instrument: drums
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
