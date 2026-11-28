@@ -13,3 +13,9 @@ ml/fist-yolo/runs/
 *.pt
 *.onnx
 .venv-coach/
+node_modules/
+web/dist/
+.vercel/
+.env
+.env.*
+!.env.example
