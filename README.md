@@ -1,6 +1,6 @@
 # Geektar — 3-Node kube32 Air Guitar + Agora Voice Coach
 
-A distributed 3-node [kube32](https://github.com/arterialist/kube32) pocket air guitar built for the Physical AI Hackathon Malaysia (**Track 2: Best Innovation**; see [hackathon-strategy.md](hackathon-strategy.md)), combining an **ESP-Mosaico (ESP32-S31)** fretboard, a wireless **M5Stack AtomS3 Lite** strummer, a **macOS CoreAudio** Karplus-Strong guitar synthesizer, and **Agora Conversational AI** voice coaching over `kube32 mcp --http`.
+A distributed 3-node [kube32](https://github.com/arterialist/kube32) pocket air guitar built for the Physical AI Hackathon Malaysia (**Track 2: Best Innovation**, [team strategy](hackathon-strategy.md)). It combines an **ESP-Mosaico (ESP32-S31)** fretboard, a wireless **M5Stack AtomS3 Lite** strummer, a **macOS CoreAudio** Karplus-Strong guitar synthesizer, and an **Agora Conversational AI** coach connected to the synth over MCP.
 
 ## Architecture
 
@@ -19,9 +19,9 @@ A distributed 3-node [kube32](https://github.com/arterialist/kube32) pocket air 
                                          CoreAudio 48 kHz speakers
                                          GET /history & POST /play
                                                       ▲
-                                                      │ kube32 mcp --http
-                                                      │ (airguitar_read_notes /
-                                                      │  airguitar_play_example)
+                                                      │ Geektar MCP adapter
+                                                      │ (start_practice /
+                                                      │  review_take)
                                                       ▼
                                             [Agora Voice Coach]
 ```
@@ -44,6 +44,7 @@ Standard 6-string tuning (bits `0..5`): `E2 (82.41 Hz)`, `A2 (110.00 Hz)`, `D3 (
 - `pods/synth/` — macOS Karplus-Strong guitar synth + 32-event ring buffer + coach chord/progression playback (`airguitar_synth.c`, `Makefile`)
 - `manifests/airguitar.yaml` — 3 Pods, 3 Services (with `kube32.io/mcp-tools` on `airguitar-synth`), and `airguitar` Ingress (`/airguitar/events` SSE)
 - `scripts/airguitar_sse_bridge.py` — SSE-to-UDP `:7400` bridge when venue Wi-Fi enforces AP client isolation
+- `scripts/geektar_coach.py` and `scripts/geektar_score.py` — Agora MCP adapter and score selection
 - `docs/MCP_COACH.md` — Agora voice coach integration guide (`kube32 mcp --http`, tool schemas, JSON-RPC examples)
 
 ## Build
@@ -111,7 +112,9 @@ python3 scripts/airguitar_sse_bridge.py \
 
 ## Agora Voice Coach (MCP)
 
-Start `kube32 mcp --http` and see [docs/MCP_COACH.md](docs/MCP_COACH.md) for full schemas and JSON-RPC examples:
+The [Agora setup guide](docs/AGORA_SETUP.md) connects Agent Studio to a dedicated MCP adapter. It exposes `start_practice` to cue the selected score range and `review_take` to compare the learner's strums with the chord targets. The adapter uses the existing synth's `/play` and `/history` routes. The [coach prompt](docs/GEEKTAR_COACH_PROMPT.md) includes a one-bar retry the judges can play.
+
+For direct synth access through kube32, use the [low-level MCP guide](docs/MCP_COACH.md):
 
 ```sh
 PYTHONPATH="$KUBE32_ROOT/python/src" KUBE32_INGRESS_URL=http://127.0.0.1:18080 \

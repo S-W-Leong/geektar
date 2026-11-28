@@ -1,0 +1,32 @@
+{
+  "title": "Perfect",
+  "description": "The chorus section is the four-chord Geektar demo cue. The warmup is an original exercise for testing note selection. Enter the team's prepared melody in the chorus melody array.",
+  "bpm": 120,
+  "beats_per_bar": 4,
+  "passages": {
+    "chorus": {
+      "bpm": 92,
+      "bars": 4,
+      "melody": [],
+      "chords": [
+        { "start_beat": 0, "duration_beats": 4, "sound": "G" },
+        { "start_beat": 4, "duration_beats": 4, "sound": "Em" },
+        { "start_beat": 8, "duration_beats": 4, "sound": "C" },
+        { "start_beat": 12, "duration_beats": 4, "sound": "D" }
+      ]
+    },
+    "warmup": {
+      "bars": 2,
+      "melody": [
+        { "start_beat": 0, "duration_beats": 1, "sound": "E4" },
+        { "start_beat": 1.5, "duration_beats": 0.5, "sound": "B3" },
+        { "start_beat": 3, "duration_beats": 1, "sound": "G3" },
+        { "start_beat": 4.5, "duration_beats": 1.5, "sound": "C4" }
+      ],
+      "chords": [
+        { "start_beat": 0, "duration_beats": 4, "sound": "Em" },
+        { "start_beat": 4, "duration_beats": 4, "sound": "C" }
+      ]
+    }
+  }
+}
