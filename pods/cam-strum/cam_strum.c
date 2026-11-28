@@ -1,65 +1,70 @@
 /*
- * airguitar-cam-strum: Camera-based YOLO fist-movement strumming Wasm pod
- * for the kube32 air guitar cluster (geektar).
+ * airguitar-cam-strum: On-device ESP-Mosaico Camera + Quantized Tiny-YOLO-Fist
+ * strumming Wasm pod for the kube32 air guitar cluster (geektar).
  *
- * Receives real-time fist detections ({cx, cy, w, h, conf, t_ms}) via HTTP
- * POST /detect from the Mac YOLO fist tracker (ml/fist-yolo/detector.py),
- * smooths vertical hand trajectory with a 1-Euro filter, computes vertical
- * velocity vy (screen heights / sec), and detects crisp down-strum / up-strum
- * crossings of a configurable strum zone with velocity gating, debounce, and
- * re-arm hysteresis.
+ * On-device pipeline (runs inside k32_tick on ESP-Mosaico esp32-d1177a):
+ *   1. Captures hardware-encoded JPEG from left-slot DVP CameraBoard via
+ *      k32_camera_capture_jpeg() (default quality=15 -> ~25 KiB fast JPEG).
+ *   2. Decodes baseline JPEG DC-only via jpeg_dc.h directly into 48x32x3 int8
+ *      YCbCr (zero AC dequant, zero IDCT).
+ *   3. Runs 5-layer Tiny-YOLO-Fist-Int8 via tiny_yolo.h using native 320 MHz
+ *      k32_conv3x3_i8 + k32_quantize_i8 host kernels (embedded weights or
+ *      optional hot-swapped flash blob "fist-yolo-weights").
+ *   4. Feeds (cx, cy, w, h, conf) into 1-Euro velocity + strum-zone crossing
+ *      state machine (down-strum & up-strum with velocity gate, debounce, and
+ *      re-arm hysteresis).
+ *   5. Emits standard airguitar.strum events via k32_event_emit() (reaches
+ *      co-located airguitar-neck on esp32-d1177a in <1 ms -> airguitar.play ->
+ *      Mac CoreAudio airguitar-synth!).
  *
- * When a strum triggers, emits a standard airguitar.strum event over kube32
- * CHANNEL_IPC using pods/common/airguitar_proto.h (seq offset >= 100000 so it
- * never collides with AtomS3 Lite's airguitar-strum seq in airguitar-synth's
- * dedup ring).
- *
- * Also supports GET /frame.jpg via k32_camera_capture_jpeg() when deployed on
- * ESP-Mosaico with hardware.kube32.io/camera; on macOS (mac-audio), returns
- * HTTP 503 with the Mosaico camera proxy hint.
- *
- * HTTP API (port 7000 / Mac pod port 17001):
- *   GET  / or /status       JSON kinematics state, counters, config, camera info
- *   POST /detect            Ingest fist bbox {cx,cy,w,h,conf,t_ms,present}
- *   POST /config            Update zone_y, hyst_y, min_vy, debounce_ms, etc.
- *   POST /reset             Reset 1-Euro filter & re-arm (optional emit_ctrl=1)
- *   POST /strum             Emit a direct test airguitar.strum event
- *   GET  /frame.jpg         Capture hardware JPEG if local camera is granted
+ * Also supports manual/external POST /detect override, live GET /frame.jpg
+ * snapshot, POST /config live tuning, POST /reset, POST /strum, and GET /status.
  */
 #include "runtime/k32_app_abi.h"
 #include "../common/airguitar_proto.h"
+#include "jpeg_dc.h"
+#include "tiny_yolo.h"
+#include "fist_yolo_weights.h"
 
 #define NOINLINE __attribute__((noinline))
 
 #define TWO_PI_F               6.2831853f
 #define CAM_JPEG_CAP           (128u * 1024u)
+#define WEIGHTS_BUF_CAP        (24u * 1024u)
 #define DEFAULT_SEQ_BASE       100000u
 
 /* Default kinematics parameters (normalized image coords 0..1, Y downward) */
 #define DEF_ZONE_Y             0.55f
 #define DEF_HYST_Y             0.07f
-#define DEF_MIN_VY             0.75f   /* screen heights / sec */
-#define DEF_MIN_CONF           0.35f
-#define DEF_DEBOUNCE_MS        130u
-#define DEF_TRACK_TIMEOUT_MS   450u
+#define DEF_MIN_VY             0.60f   /* screen heights / sec */
+#define DEF_MIN_CONF           0.45f
+#define DEF_DEBOUNCE_MS        180u
+#define DEF_TRACK_TIMEOUT_MS   1500u
 #define DEF_UP_STRUM           1u
 #define DEF_MIN_CUTOFF         1.80f   /* Hz */
 #define DEF_BETA               0.45f   /* speed coefficient */
 #define DEF_D_CUTOFF           2.50f   /* Hz */
 #define DEF_ZONE_X_MIN         0.00f
 #define DEF_ZONE_X_MAX         1.00f
-#define DEF_LOG_EVERY          15u
+#define DEF_LOG_EVERY          5u
+#define DEF_AUTO_CAM           1u
+#define DEF_JPEG_Q             15u
+#define DEF_CAM_ROT            0u
 
 #define STRUM_DIR_NONE         0u
 #define STRUM_DIR_DOWN         1u
 #define STRUM_DIR_UP           2u
 
-/* ---- Linear memory buffers (fits comfortably in 256 KiB) ------------- */
+/* ---- Linear memory buffers (fits inside 512 KiB) --------------------- */
 static uint8_t  g_req_buf[2048];
-static char     g_resp_buf[1536];
+static char     g_resp_buf[2048];
 static char     g_ev_buf[AG_MAX_PAYLOAD_BYTES + 16u];
 static char     g_log_buf[384];
 static uint8_t  g_jpeg_buf[CAM_JPEG_CAP];
+static uint8_t  g_weights_buf[WEIGHTS_BUF_CAP] __attribute__((aligned(4)));
+static jdc_ctx_t  g_jdc;
+static ty_model_t g_yolo;
+static int8_t   g_img_i8[TY_IN_W * TY_IN_H * 3u];
 
 /* ---- Configuration --------------------------------------------------- */
 static float    cfg_zone_y = DEF_ZONE_Y;
@@ -75,6 +80,9 @@ static uint32_t cfg_debounce_ms = DEF_DEBOUNCE_MS;
 static uint32_t cfg_track_timeout_ms = DEF_TRACK_TIMEOUT_MS;
 static uint8_t  cfg_up_strum = DEF_UP_STRUM;
 static uint32_t cfg_log_every = DEF_LOG_EVERY;
+static uint8_t  cfg_auto_cam = DEF_AUTO_CAM;
+static uint32_t cfg_jpeg_q = DEF_JPEG_Q;
+static uint32_t cfg_cam_rot = DEF_CAM_ROT;
 
 /* ---- 1-Euro Filter state --------------------------------------------- */
 typedef struct {
@@ -99,10 +107,10 @@ static float    g_raw_conf = 0.0f;
 static float    g_filt_cx = 0.0f;
 static float    g_filt_cy = 0.0f;
 static float    g_vy = 0.0f;
-static int64_t  g_last_det_t_ms = 0;      /* detection timestamp (client or node) */
-static int64_t  g_last_det_node_ms = 0;   /* local node k32_time_ms() */
+static int64_t  g_last_det_t_ms = 0;
+static int64_t  g_last_det_node_ms = 0;
 
-/* ---- Counters & telemetry -------------------------------------------- */
+/* ---- Counters & on-device vision telemetry --------------------------- */
 static uint32_t g_seq = DEFAULT_SEQ_BASE;
 static uint32_t g_detect_count = 0u;
 static uint32_t g_valid_detect_count = 0u;
@@ -115,11 +123,25 @@ static float    g_last_strum_vy = 0.0f;
 static int64_t  g_last_strum_t_ms = -100000;
 static int32_t  g_last_emit_rc = 0;
 
-/* ---- Optional local camera probe ------------------------------------- */
+/* ---- On-device camera & Tiny-YOLO metrics ---------------------------- */
 static int32_t  g_cam_rc = K32_ERR_NODEV;
 static uint32_t g_cam_w = 0u;
 static uint32_t g_cam_h = 0u;
 static int32_t  g_last_jpeg_sz = 0;
+static uint8_t  g_model_source = 0u;   /* 0=none, 1=embedded, 2=blob */
+static uint32_t g_cam_frames = 0u;
+static uint32_t g_cam_errors = 0u;
+static int32_t  g_last_cap_ms = 0;
+static int32_t  g_last_dec_ms = 0;
+static int32_t  g_last_inf_ms = 0;
+static int32_t  g_last_tot_ms = 0;
+static int64_t  g_last_frame_ms = 0;
+static float    g_fps_ema = 0.0f;
+static float    g_last_yolo_conf = 0.0f;
+static float    g_last_yolo_cx = 0.0f;
+static float    g_last_yolo_cy = 0.0f;
+static float    g_last_yolo_w = 0.0f;
+static float    g_last_yolo_h = 0.0f;
 
 /* ---- Freestanding math & string helpers ------------------------------ */
 
@@ -148,16 +170,18 @@ static NOINLINE int mem_eq(const char* a, uint32_t alen, const char* b) {
     return (i == alen && b[i] == '\0') ? 1 : 0;
 }
 
-/* Format fixed-point float with 3 decimal places (e.g. -1.234) */
+static NOINLINE int starts_with(const char* a, uint32_t alen, const char* pfx) {
+    uint32_t plen = str_len(pfx);
+    if (alen < plen) return 0;
+    for (uint32_t i = 0u; i < plen; i++) {
+        if (a[i] != pfx[i]) return 0;
+    }
+    return 1;
+}
+
 static NOINLINE void w_f3(ag_writer_t* w, float v) {
-    if (v != v) { /* NaN guard */
-        ag_w_str(w, "0.000");
-        return;
-    }
-    if (v < 0.0f) {
-        ag_w_ch(w, '-');
-        v = -v;
-    }
+    if (v != v) { ag_w_str(w, "0.000"); return; }
+    if (v < 0.0f) { ag_w_ch(w, '-'); v = -v; }
     if (v > 999999.0f) v = 999999.0f;
     uint64_t scaled = (uint64_t)(v * 1000.0f + 0.5f);
     uint64_t whole = scaled / 1000u;
@@ -170,14 +194,8 @@ static NOINLINE void w_f3(ag_writer_t* w, float v) {
 }
 
 static NOINLINE void w_f2(ag_writer_t* w, float v) {
-    if (v != v) {
-        ag_w_str(w, "0.00");
-        return;
-    }
-    if (v < 0.0f) {
-        ag_w_ch(w, '-');
-        v = -v;
-    }
+    if (v != v) { ag_w_str(w, "0.00"); return; }
+    if (v < 0.0f) { ag_w_ch(w, '-'); v = -v; }
     if (v > 999999.0f) v = 999999.0f;
     uint64_t scaled = (uint64_t)(v * 100.0f + 0.5f);
     uint64_t whole = scaled / 100u;
@@ -193,15 +211,9 @@ static NOINLINE int parse_float_slice(const char* s, uint32_t len, float* out) {
     uint32_t i = 0u;
     while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
     if (i >= len) return 0;
-
     int neg = 0;
-    if (s[i] == '-') {
-        neg = 1;
-        i++;
-    } else if (s[i] == '+') {
-        i++;
-    }
-
+    if (s[i] == '-') { neg = 1; i++; }
+    else if (s[i] == '+') { i++; }
     int any = 0;
     double val = 0.0;
     while (i < len && s[i] >= '0' && s[i] <= '9') {
@@ -229,16 +241,10 @@ static NOINLINE int parse_i64_slice(const char* s, uint32_t len, int64_t* out) {
     uint32_t i = 0u;
     while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
     if (i >= len) return 0;
-
     int neg = 0;
-    if (s[i] == '-') {
-        neg = 1;
-        i++;
-    } else if (s[i] == '+') {
-        i++;
-    }
+    if (s[i] == '-') { neg = 1; i++; }
+    else if (s[i] == '+') { i++; }
     if (i >= len || s[i] < '0' || s[i] > '9') return 0;
-
     uint64_t acc = 0u;
     while (i < len && s[i] >= '0' && s[i] <= '9') {
         acc = acc * 10u + (uint64_t)(s[i] - '0');
@@ -252,24 +258,19 @@ static NOINLINE int json_get_float(const char* data, uint32_t len, const char* k
     if (!data || !key || !out) return 0;
     uint32_t klen = str_len(key);
     if (klen == 0u || len < klen + 3u) return 0;
-
     for (uint32_t i = 0u; i + klen + 2u < len; i++) {
         if (data[i] != '"') continue;
         uint32_t j = 0u;
         while (j < klen && data[i + 1u + j] == key[j]) j++;
         if (j != klen || data[i + 1u + klen] != '"') continue;
-
         uint32_t p = i + 2u + klen;
         while (p < len && (data[p] == ' ' || data[p] == '\t')) p++;
         if (p >= len || data[p] != ':') continue;
         p++;
         while (p < len && (data[p] == ' ' || data[p] == '\t')) p++;
         if (p >= len) return 0;
-
         uint32_t start = p;
-        while (p < len && ((data[p] >= '0' && data[p] <= '9') || data[p] == '-' || data[p] == '+' || data[p] == '.')) {
-            p++;
-        }
+        while (p < len && ((data[p] >= '0' && data[p] <= '9') || data[p] == '-' || data[p] == '+' || data[p] == '.')) p++;
         return parse_float_slice(data + start, p - start, out);
     }
     return 0;
@@ -300,9 +301,7 @@ static NOINLINE int param_get_float(const char* body, uint32_t blen,
     if (blen > 0u && json_get_float(body, blen, key, out)) return 1;
     const char* s = 0;
     uint32_t sl = 0u;
-    if (query_get_slice(query, qlen, key, &s, &sl)) {
-        return parse_float_slice(s, sl, out);
-    }
+    if (query_get_slice(query, qlen, key, &s, &sl)) return parse_float_slice(s, sl, out);
     return 0;
 }
 
@@ -312,9 +311,7 @@ static NOINLINE int param_get_i64(const char* body, uint32_t blen,
     if (blen > 0u && ag_json_get_i64(body, blen, key, out)) return 1;
     const char* s = 0;
     uint32_t sl = 0u;
-    if (query_get_slice(query, qlen, key, &s, &sl)) {
-        return parse_i64_slice(s, sl, out);
-    }
+    if (query_get_slice(query, qlen, key, &s, &sl)) return parse_i64_slice(s, sl, out);
     return 0;
 }
 
@@ -341,7 +338,13 @@ static NOINLINE const char* dir_name(uint8_t dir) {
     return "none";
 }
 
-/* ---- 1-Euro Filter (Casiez et al., CHI 2012) ------------------------- */
+static NOINLINE const char* model_src_name(uint8_t s) {
+    if (s == 2u) return "blob";
+    if (s == 1u) return "embedded";
+    return "none";
+}
+
+/* ---- 1-Euro Filter --------------------------------------------------- */
 
 static inline float smoothing_alpha(float cutoff_hz, float dt_s) {
     if (cutoff_hz <= 0.001f) cutoff_hz = 0.001f;
@@ -371,11 +374,46 @@ static NOINLINE float one_euro_update(one_euro_t* f, float x, float dt_s,
     float cutoff = min_cutoff + beta * fabsf_local(dx_hat);
     float a = smoothing_alpha(cutoff, dt_s);
     float x_hat = a * x + (1.0f - a) * f->x_hat;
-
     f->x_hat = x_hat;
     f->dx_hat = dx_hat;
     if (out_dx) *out_dx = dx_hat;
     return x_hat;
+}
+
+/* ---- Model loader (optional flash blob -> embedded fallback) --------- */
+
+static NOINLINE void load_fist_model(void) {
+    g_model_source = 0u;
+    g_yolo.loaded = 0u;
+
+    /* 1. Try optional hot-swapped flash blob "fist-yolo-weights" */
+    static const char kBlobName[] = "fist-yolo-weights";
+    int32_t bh = k32_blob_open(kBlobName, sizeof(kBlobName) - 1u);
+    if (bh >= 0) {
+        int32_t bsz = k32_blob_size(bh);
+        if (bsz > 16 && (uint32_t)bsz <= WEIGHTS_BUF_CAP) {
+            uint32_t got = 0u;
+            while (got < (uint32_t)bsz) {
+                int32_t n = k32_blob_read(bh, got, g_weights_buf + got, (uint32_t)bsz - got);
+                if (n <= 0) break;
+                got += (uint32_t)n;
+            }
+            if (got == (uint32_t)bsz && ty_load_weights(&g_yolo, g_weights_buf, got) == 0) {
+                g_model_source = 2u;
+            }
+        }
+        (void)k32_blob_close(bh);
+    }
+
+    /* 2. Fall back to embedded trained weights (copy into 4-byte aligned buffer) */
+    if (!g_yolo.loaded && FIST_YOLO_WEIGHTS_BYTES <= WEIGHTS_BUF_CAP) {
+        for (uint32_t i = 0u; i < FIST_YOLO_WEIGHTS_BYTES; i++) {
+            g_weights_buf[i] = FIST_YOLO_EMBEDDED_WEIGHTS[i];
+        }
+        if (ty_load_weights(&g_yolo, g_weights_buf, FIST_YOLO_WEIGHTS_BYTES) == 0) {
+            g_model_source = 1u;
+        }
+    }
 }
 
 /* ---- Strum event emission & structured logging ----------------------- */
@@ -386,7 +424,6 @@ static NOINLINE int32_t emit_cam_strum(uint8_t dir, float vy, int64_t det_t_ms,
     msg.seq = ++g_seq;
     msg.t_atom_ms = node_ms;
 
-    /* Map strum speed |vy| to a compact gesture duration (20..120 ms) */
     float speed = fabsf_local(vy);
     uint32_t dur_ms = 40u;
     if (speed > 0.1f) {
@@ -416,13 +453,12 @@ static NOINLINE int32_t emit_cam_strum(uint8_t dir, float vy, int64_t det_t_ms,
     ag_w_str(&lg, " ev=strum dir="); ag_w_str(&lg, dir_name(dir));
     ag_w_str(&lg, " seq="); ag_w_u64(&lg, msg.seq);
     ag_w_str(&lg, " src="); ag_w_str(&lg, src);
-    ag_w_str(&lg, " bbox=["); w_f3(&lg, g_raw_cx); ag_w_ch(&lg, ',');
-    w_f3(&lg, g_raw_cy); ag_w_ch(&lg, ',');
-    w_f3(&lg, g_raw_w); ag_w_ch(&lg, ',');
-    w_f3(&lg, g_raw_h); ag_w_ch(&lg, ']');
+    ag_w_str(&lg, " cx="); w_f3(&lg, g_raw_cx);
+    ag_w_str(&lg, " cy="); w_f3(&lg, g_raw_cy);
     ag_w_str(&lg, " conf="); w_f2(&lg, g_raw_conf);
-    ag_w_str(&lg, " cy_f="); w_f3(&lg, g_filt_cy);
     ag_w_str(&lg, " vy="); w_f3(&lg, vy);
+    ag_w_str(&lg, " cap_ms="); ag_w_i64(&lg, g_last_cap_ms);
+    ag_w_str(&lg, " inf_ms="); ag_w_i64(&lg, g_last_inf_ms);
     ag_w_str(&lg, " emit_rc="); ag_w_i64(&lg, rc);
     k32_log(g_log_buf, lg.len);
 
@@ -453,7 +489,8 @@ typedef struct {
 
 static NOINLINE detect_result_t process_detection(float cx, float cy, float w, float h,
                                                   float conf, int64_t det_t_ms,
-                                                  int present, int64_t node_ms) {
+                                                  int present, int64_t node_ms,
+                                                  const char* src_tag) {
     detect_result_t res;
     res.tracked = 0u;
     res.strum_fired = 0u;
@@ -472,19 +509,14 @@ static NOINLINE detect_result_t process_detection(float cx, float cy, float w, f
         return res;
     }
 
-    /* Clamp normalized coordinates */
     cx = clampf_local(cx, 0.0f, 1.0f);
     cy = clampf_local(cy, 0.0f, 1.0f);
     w  = clampf_local(w,  0.0f, 1.0f);
     h  = clampf_local(h,  0.0f, 1.0f);
     conf = clampf_local(conf, 0.0f, 1.0f);
 
-    /* Horizontal ROI gate */
-    if (cx < cfg_zone_x_min || cx > cfg_zone_x_max) {
-        return res;
-    }
+    if (cx < cfg_zone_x_min || cx > cfg_zone_x_max) return res;
 
-    /* Reset filter after long tracking gap so re-entry never causes a velocity spike */
     int64_t dt_ms = g_tracked ? (det_t_ms - g_last_det_t_ms) : 0;
     if (!g_tracked || dt_ms <= 0 || dt_ms > (int64_t)cfg_track_timeout_ms) {
         one_euro_reset(&g_filt_x);
@@ -492,8 +524,8 @@ static NOINLINE detect_result_t process_detection(float cx, float cy, float w, f
         g_tracked = 0u;
     }
 
-    float dt_s = (dt_ms > 0) ? ((float)dt_ms * 0.001f) : (1.0f / 30.0f);
-    dt_s = clampf_local(dt_s, 0.005f, 0.250f);
+    float dt_s = (dt_ms > 0) ? ((float)dt_ms * 0.001f) : (1.0f / 15.0f);
+    dt_s = clampf_local(dt_s, 0.005f, 1.000f);
 
     float prev_cy = g_filt_cy;
     uint8_t was_tracked = g_tracked;
@@ -503,12 +535,10 @@ static NOINLINE detect_result_t process_detection(float cx, float cy, float w, f
     float fx = one_euro_update(&g_filt_x, cx, dt_s, cfg_min_cutoff, cfg_beta, cfg_d_cutoff, &vx_unused);
     float fy = one_euro_update(&g_filt_y, cy, dt_s, cfg_min_cutoff, cfg_beta, cfg_d_cutoff, &vy_filt);
 
-    /* Also compute instantaneous raw step velocity to catch fast single-frame jumps */
     float vy_inst = was_tracked ? ((cy - g_raw_cy) / dt_s) : 0.0f;
     float vy_eff = vy_filt;
     if (was_tracked && fabsf_local(vy_inst) > fabsf_local(vy_filt) &&
         ((vy_inst > 0.0f && vy_filt >= 0.0f) || (vy_inst < 0.0f && vy_filt <= 0.0f))) {
-        /* Blend 50/50 when instantaneous burst agrees in direction with filtered vy */
         vy_eff = 0.5f * vy_filt + 0.5f * vy_inst;
     }
 
@@ -531,18 +561,15 @@ static NOINLINE detect_result_t process_detection(float cx, float cy, float w, f
     float lower_arm = cfg_zone_y + cfg_hyst_y;
 
     if (!was_tracked) {
-        /* Initial entry sets arming cleanly based on which side of the strum line we entered */
         g_armed_down = (fy < cfg_zone_y) ? 1u : 0u;
         g_armed_up   = (fy > cfg_zone_y) ? 1u : 0u;
     } else {
-        /* Re-arm hysteresis thresholds */
         if (fy <= upper_arm) g_armed_down = 1u;
         if (fy >= lower_arm) g_armed_up = 1u;
 
         int64_t since_strum = det_t_ms - g_last_strum_t_ms;
         int debounced_ok = (det_t_ms < g_last_strum_t_ms || since_strum >= (int64_t)cfg_debounce_ms) ? 1 : 0;
 
-        /* Detect downward crossing across zone_y */
         int crossed_down = ((prev_cy < cfg_zone_y && fy >= cfg_zone_y) ||
                             (prev_raw_cy < cfg_zone_y && cy >= cfg_zone_y));
         int crossed_up   = ((prev_cy > cfg_zone_y && fy <= cfg_zone_y) ||
@@ -551,14 +578,14 @@ static NOINLINE detect_result_t process_detection(float cx, float cy, float w, f
         if (debounced_ok && g_armed_down && crossed_down && vy_eff >= cfg_min_vy) {
             g_armed_down = 0u;
             g_armed_up = 1u;
-            res.emit_rc = emit_cam_strum(STRUM_DIR_DOWN, vy_eff, det_t_ms, node_ms, "yolo");
+            res.emit_rc = emit_cam_strum(STRUM_DIR_DOWN, vy_eff, det_t_ms, node_ms, src_tag);
             res.strum_fired = 1u;
             res.strum_dir = STRUM_DIR_DOWN;
             res.strum_seq = g_last_strum_seq;
         } else if (debounced_ok && cfg_up_strum && g_armed_up && crossed_up && vy_eff <= -cfg_min_vy) {
             g_armed_up = 0u;
             g_armed_down = 1u;
-            res.emit_rc = emit_cam_strum(STRUM_DIR_UP, vy_eff, det_t_ms, node_ms, "yolo");
+            res.emit_rc = emit_cam_strum(STRUM_DIR_UP, vy_eff, det_t_ms, node_ms, src_tag);
             res.strum_fired = 1u;
             res.strum_dir = STRUM_DIR_UP;
             res.strum_seq = g_last_strum_seq;
@@ -569,13 +596,11 @@ static NOINLINE detect_result_t process_detection(float cx, float cy, float w, f
         ag_writer_t lg;
         ag_w_init(&lg, g_log_buf, sizeof(g_log_buf));
         ag_w_str(&lg, "airguitar-cam-strum: t_ms="); ag_w_i64(&lg, node_ms);
-        ag_w_str(&lg, " ev=detect n="); ag_w_u64(&lg, g_valid_detect_count);
-        ag_w_str(&lg, " bbox=["); w_f3(&lg, cx); ag_w_ch(&lg, ',');
-        w_f3(&lg, cy); ag_w_ch(&lg, ',');
-        w_f3(&lg, w); ag_w_ch(&lg, ',');
-        w_f3(&lg, h); ag_w_ch(&lg, ']');
+        ag_w_str(&lg, " ev=detect src="); ag_w_str(&lg, src_tag);
+        ag_w_str(&lg, " n="); ag_w_u64(&lg, g_valid_detect_count);
+        ag_w_str(&lg, " cx="); w_f3(&lg, cx);
+        ag_w_str(&lg, " cy="); w_f3(&lg, cy);
         ag_w_str(&lg, " conf="); w_f2(&lg, conf);
-        ag_w_str(&lg, " cy_f="); w_f3(&lg, fy);
         ag_w_str(&lg, " vy="); w_f3(&lg, vy_eff);
         ag_w_str(&lg, " armed=");
         ag_w_ch(&lg, g_armed_down ? 'D' : '-');
@@ -589,6 +614,78 @@ static NOINLINE detect_result_t process_detection(float cx, float cy, float w, f
     return res;
 }
 
+/* ---- On-device camera capture + DC-JPEG decode + Tiny-YOLO step ------ */
+
+static NOINLINE int32_t run_ondevice_frame(int64_t now_ms) {
+    int64_t t0 = k32_time_ms();
+    int32_t sz = k32_camera_capture_jpeg(g_jpeg_buf, CAM_JPEG_CAP, cfg_jpeg_q);
+    int64_t t1 = k32_time_ms();
+    g_last_cap_ms = (int32_t)(t1 - t0);
+    g_last_jpeg_sz = sz;
+    if (sz <= 0) {
+        g_cam_errors++;
+        return sz;
+    }
+
+    uint32_t iw = 0u, ih = 0u;
+    int32_t drc = jdc_decode_to_ycbcr48x32(&g_jdc, g_jpeg_buf, (uint32_t)sz, cfg_cam_rot, g_img_i8, &iw, &ih);
+    int64_t t2 = k32_time_ms();
+    g_last_dec_ms = (int32_t)(t2 - t1);
+    if (iw > 0u && ih > 0u) {
+        g_cam_w = iw;
+        g_cam_h = ih;
+    }
+    if (drc != 0) {
+        g_cam_errors++;
+        return drc;
+    }
+
+    ty_det_t det;
+    det.cx = 0.0f; det.cy = 0.0f; det.w = 0.0f; det.h = 0.0f; det.conf = 0.0f;
+    det.obj_logit = -10.0f; det.gx = 0u; det.gy = 0u;
+    int32_t irc = ty_infer(&g_yolo, g_img_i8, &det, 0);
+    int64_t t3 = k32_time_ms();
+    g_last_inf_ms = (int32_t)(t3 - t2);
+    g_last_tot_ms = (int32_t)(t3 - t0);
+    if (irc != 0) {
+        g_cam_errors++;
+        return irc;
+    }
+
+    g_cam_frames++;
+    if (g_last_frame_ms > 0 && t3 > g_last_frame_ms) {
+        float inst_fps = 1000.0f / (float)(t3 - g_last_frame_ms);
+        g_fps_ema = (g_fps_ema <= 0.01f) ? inst_fps : (0.75f * g_fps_ema + 0.25f * inst_fps);
+    }
+    g_last_frame_ms = t3;
+
+    g_last_yolo_conf = det.conf;
+    g_last_yolo_cx = det.cx;
+    g_last_yolo_cy = det.cy;
+    g_last_yolo_w = det.w;
+    g_last_yolo_h = det.h;
+
+    (void)process_detection(det.cx, det.cy, det.w, det.h, det.conf, t3, 1, t3, "mosaico-yolo");
+
+    if (cfg_log_every > 0u && (g_cam_frames % cfg_log_every) == 0u) {
+        ag_writer_t lg;
+        ag_w_init(&lg, g_log_buf, sizeof(g_log_buf));
+        ag_w_str(&lg, "airguitar-cam-strum: t_ms="); ag_w_i64(&lg, now_ms);
+        ag_w_str(&lg, " ev=frame n="); ag_w_u64(&lg, g_cam_frames);
+        ag_w_str(&lg, " jpg="); ag_w_i64(&lg, sz);
+        ag_w_str(&lg, " cap_ms="); ag_w_i64(&lg, g_last_cap_ms);
+        ag_w_str(&lg, " dec_ms="); ag_w_i64(&lg, g_last_dec_ms);
+        ag_w_str(&lg, " inf_ms="); ag_w_i64(&lg, g_last_inf_ms);
+        ag_w_str(&lg, " fps="); w_f2(&lg, g_fps_ema);
+        ag_w_str(&lg, " cx="); w_f3(&lg, det.cx);
+        ag_w_str(&lg, " cy="); w_f3(&lg, det.cy);
+        ag_w_str(&lg, " conf="); w_f2(&lg, det.conf);
+        ag_w_str(&lg, " vy="); w_f3(&lg, g_vy);
+        k32_log(g_log_buf, lg.len);
+    }
+    return 0;
+}
+
 /* ---- Pod lifecycle exports ------------------------------------------- */
 
 K32_EXPORT("k32_alloc") uint32_t k32_alloc(uint32_t size) {
@@ -596,24 +693,30 @@ K32_EXPORT("k32_alloc") uint32_t k32_alloc(uint32_t size) {
 }
 
 K32_EXPORT("k32_init") int32_t k32_init(void) {
-    g_seq = env_u32("SEQ_BASE", DEFAULT_SEQ_BASE);
+    uint32_t seq_base = env_u32("SEQ_BASE", DEFAULT_SEQ_BASE);
+    /* Offset across restarts so airguitar-synth's 16-entry dedup ring never drops first strum */
+    uint32_t jitter = (k32_random() & 0x3FFu) * 16u;
+    g_seq = seq_base + jitter;
+
     cfg_zone_y = clampf_local(env_float("ZONE_Y", DEF_ZONE_Y), 0.10f, 0.90f);
     cfg_hyst_y = clampf_local(env_float("HYST_Y", DEF_HYST_Y), 0.01f, 0.30f);
     cfg_min_vy = clampf_local(env_float("MIN_VY", DEF_MIN_VY), 0.05f, 10.0f);
     cfg_min_conf = clampf_local(env_float("MIN_CONF", DEF_MIN_CONF), 0.05f, 0.99f);
     cfg_debounce_ms = env_u32("DEBOUNCE_MS", DEF_DEBOUNCE_MS);
+    cfg_track_timeout_ms = env_u32("TRACK_TIMEOUT_MS", DEF_TRACK_TIMEOUT_MS);
     cfg_up_strum = (uint8_t)(env_u32("UP_STRUM", DEF_UP_STRUM) ? 1u : 0u);
     cfg_log_every = env_u32("LOG_EVERY", DEF_LOG_EVERY);
+    cfg_auto_cam = (uint8_t)(env_u32("AUTO_CAM", DEF_AUTO_CAM) ? 1u : 0u);
+    cfg_jpeg_q = env_u32("JPEG_Q", DEF_JPEG_Q);
+    if (cfg_jpeg_q < 10u) cfg_jpeg_q = 10u;
+    if (cfg_jpeg_q > 90u) cfg_jpeg_q = 90u;
+    cfg_cam_rot = env_u32("CAM_ROT", DEF_CAM_ROT);
 
     reset_tracker();
+    load_fist_model();
 
-    /* Probe local camera (succeeds on ESP-Mosaico when granted CAMERA, returns
-     * K32_ERR_PERM / K32_ERR_NODEV cleanly on macOS). */
     k32_camera_info_t ci;
-    ci.width = 0u;
-    ci.height = 0u;
-    ci.pixel_format = 0u;
-    ci.flags = 0u;
+    ci.width = 0u; ci.height = 0u; ci.pixel_format = 0u; ci.flags = 0u;
     g_cam_rc = k32_camera_info(&ci);
     if (g_cam_rc == 0) {
         g_cam_w = ci.width;
@@ -624,13 +727,13 @@ K32_EXPORT("k32_init") int32_t k32_init(void) {
     ag_writer_t lg;
     ag_w_init(&lg, g_log_buf, sizeof(g_log_buf));
     ag_w_str(&lg, "airguitar-cam-strum: t_ms="); ag_w_i64(&lg, now_ms);
-    ag_w_str(&lg, " ev=init seq_base="); ag_w_u64(&lg, g_seq);
-    ag_w_str(&lg, " zone_y="); w_f2(&lg, cfg_zone_y);
-    ag_w_str(&lg, " hyst_y="); w_f2(&lg, cfg_hyst_y);
-    ag_w_str(&lg, " min_vy="); w_f2(&lg, cfg_min_vy);
-    ag_w_str(&lg, " debounce_ms="); ag_w_u64(&lg, cfg_debounce_ms);
-    ag_w_str(&lg, " up_strum="); ag_w_u64(&lg, cfg_up_strum);
+    ag_w_str(&lg, " ev=init seq="); ag_w_u64(&lg, g_seq);
+    ag_w_str(&lg, " model="); ag_w_str(&lg, model_src_name(g_model_source));
     ag_w_str(&lg, " cam_rc="); ag_w_i64(&lg, g_cam_rc);
+    ag_w_str(&lg, " auto_cam="); ag_w_u64(&lg, cfg_auto_cam);
+    ag_w_str(&lg, " q="); ag_w_u64(&lg, cfg_jpeg_q);
+    ag_w_str(&lg, " zone_y="); w_f2(&lg, cfg_zone_y);
+    ag_w_str(&lg, " min_vy="); w_f2(&lg, cfg_min_vy);
     k32_log(g_log_buf, lg.len);
     return 0;
 }
@@ -638,16 +741,23 @@ K32_EXPORT("k32_init") int32_t k32_init(void) {
 K32_EXPORT("k32_tick") int32_t k32_tick(uint32_t uptime_ms) {
     (void)uptime_ms;
     int64_t now_ms = k32_time_ms();
-    if (g_tracked && (now_ms - g_last_det_node_ms) > (int64_t)cfg_track_timeout_ms) {
+
+    if (cfg_auto_cam && g_cam_rc == 0 && g_yolo.loaded) {
+        (void)run_ondevice_frame(now_ms);
+    } else if (g_tracked && (now_ms - g_last_det_node_ms) > (int64_t)cfg_track_timeout_ms) {
         reset_tracker();
     }
+    /* Return 0 to respect manifest tick-interval and never starve airguitar-neck */
     return 0;
 }
 
 /* ---- JSON builders --------------------------------------------------- */
 
 static NOINLINE void write_config_json(ag_writer_t* w) {
-    ag_w_str(w, "{\"zone_y\":"); w_f3(w, cfg_zone_y);
+    ag_w_str(w, "{\"auto_cam\":"); ag_w_u64(w, cfg_auto_cam);
+    ag_w_str(w, ",\"jpeg_q\":"); ag_w_u64(w, cfg_jpeg_q);
+    ag_w_str(w, ",\"cam_rot\":"); ag_w_u64(w, cfg_cam_rot);
+    ag_w_str(w, ",\"zone_y\":"); w_f3(w, cfg_zone_y);
     ag_w_str(w, ",\"hyst_y\":"); w_f3(w, cfg_hyst_y);
     ag_w_str(w, ",\"min_vy\":"); w_f3(w, cfg_min_vy);
     ag_w_str(w, ",\"min_conf\":"); w_f3(w, cfg_min_conf);
@@ -666,6 +776,20 @@ static NOINLINE void write_config_json(ag_writer_t* w) {
 static NOINLINE void write_status_json(ag_writer_t* w, int64_t now_ms) {
     ag_w_str(w, "{\"ok\":true,\"pod\":\"airguitar-cam-strum\"");
     ag_w_str(w, ",\"t_ms\":"); ag_w_i64(w, now_ms);
+    ag_w_str(w, ",\"model_loaded\":"); ag_w_str(w, g_yolo.loaded ? "true" : "false");
+    ag_w_str(w, ",\"model_source\":\""); ag_w_str(w, model_src_name(g_model_source));
+    ag_w_str(w, "\",\"fps\":"); w_f2(w, g_fps_ema);
+    ag_w_str(w, ",\"capture_ms\":"); ag_w_i64(w, g_last_cap_ms);
+    ag_w_str(w, ",\"decode_ms\":"); ag_w_i64(w, g_last_dec_ms);
+    ag_w_str(w, ",\"infer_ms\":"); ag_w_i64(w, g_last_inf_ms);
+    ag_w_str(w, ",\"total_ms\":"); ag_w_i64(w, g_last_tot_ms);
+    ag_w_str(w, ",\"frames\":"); ag_w_u64(w, g_cam_frames);
+    ag_w_str(w, ",\"cam_errors\":"); ag_w_u64(w, g_cam_errors);
+    ag_w_str(w, ",\"last_conf\":"); w_f3(w, g_last_yolo_conf);
+    ag_w_str(w, ",\"cx\":"); w_f3(w, g_raw_cx);
+    ag_w_str(w, ",\"cy\":"); w_f3(w, g_raw_cy);
+    ag_w_str(w, ",\"vy\":"); w_f3(w, g_vy);
+    ag_w_str(w, ",\"strum_count\":"); ag_w_u64(w, g_strum_count);
     ag_w_str(w, ",\"tracked\":"); ag_w_str(w, g_tracked ? "true" : "false");
     ag_w_str(w, ",\"armed_down\":"); ag_w_str(w, g_armed_down ? "true" : "false");
     ag_w_str(w, ",\"armed_up\":"); ag_w_str(w, g_armed_up ? "true" : "false");
@@ -680,6 +804,11 @@ static NOINLINE void write_status_json(ag_writer_t* w, int64_t now_ms) {
     ag_w_str(w, "\",\"vy\":"); w_f3(w, g_last_strum_vy);
     ag_w_str(w, ",\"t_ms\":"); ag_w_i64(w, g_last_strum_t_ms);
     ag_w_str(w, ",\"emit_rc\":"); ag_w_i64(w, g_last_emit_rc);
+    ag_w_str(w, "},\"yolo\":{\"cx\":"); w_f3(w, g_last_yolo_cx);
+    ag_w_str(w, ",\"cy\":"); w_f3(w, g_last_yolo_cy);
+    ag_w_str(w, ",\"w\":"); w_f3(w, g_last_yolo_w);
+    ag_w_str(w, ",\"h\":"); w_f3(w, g_last_yolo_h);
+    ag_w_str(w, ",\"conf\":"); w_f3(w, g_last_yolo_conf);
     ag_w_str(w, "},\"fist\":{\"cx\":"); w_f3(w, g_raw_cx);
     ag_w_str(w, ",\"cy\":"); w_f3(w, g_raw_cy);
     ag_w_str(w, ",\"w\":"); w_f3(w, g_raw_w);
@@ -704,7 +833,6 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
     const char* req = (const char*)(uintptr_t)ptr;
     int64_t now_ms = k32_time_ms();
 
-    /* Parse request line: METHOD SP PATH[?QUERY] LF ... LF LF body */
     uint32_t sp = 0u;
     while (sp < len && req[sp] != ' ') sp++;
     const char* method = req;
@@ -721,41 +849,48 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
     const char* query = (qmark < pend) ? (req + qmark + 1u) : (req + pend);
     uint32_t qlen = (qmark < pend) ? (pend - qmark - 1u) : 0u;
 
-    /* Find HTTP body after blank line (\n\n or \r\n\r\n) */
+    /* Strip optional Ingress prefixes (/airguitar/cam-strum, /cam-strum) */
+    if (starts_with(path, plen, "/airguitar/cam-strum")) {
+        path += 20u; plen -= 20u;
+    } else if (starts_with(path, plen, "/cam-strum")) {
+        path += 10u; plen -= 10u;
+    }
+    if (plen == 0u) { path = "/"; plen = 1u; }
+
     const char* body = req + len;
     uint32_t blen = 0u;
     for (uint32_t i = pend; i + 1u < len; i++) {
         if (req[i] == '\n' && req[i + 1u] == '\n') {
-            body = req + i + 2u;
-            blen = len - (i + 2u);
-            break;
+            body = req + i + 2u; blen = len - (i + 2u); break;
         }
         if (i + 3u < len && req[i] == '\r' && req[i + 1u] == '\n' &&
             req[i + 2u] == '\r' && req[i + 3u] == '\n') {
-            body = req + i + 4u;
-            blen = len - (i + 4u);
-            break;
+            body = req + i + 4u; blen = len - (i + 4u); break;
         }
     }
 
     int is_get  = mem_eq(method, mlen, "GET");
     int is_post = mem_eq(method, mlen, "POST");
 
-    /* Optional local Mosaico camera JPEG endpoint */
+    /* Live/cached JPEG debug snapshot */
     if (is_get && (mem_eq(path, plen, "/frame.jpg") || mem_eq(path, plen, "/snapshot.jpg"))) {
-        int64_t qv = 70;
-        (void)param_get_i64(0, 0u, query, qlen, "quality", &qv);
-        if (qv < 10) qv = 10;
-        if (qv > 95) qv = 95;
-
-        int32_t sz = k32_camera_capture_jpeg(g_jpeg_buf, CAM_JPEG_CAP, (uint32_t)qv);
-        g_last_jpeg_sz = sz;
+        int64_t fresh = 0;
+        (void)param_get_i64(0, 0u, query, qlen, "fresh", &fresh);
+        int32_t sz = g_last_jpeg_sz;
+        if (fresh || sz <= 0) {
+            int64_t qv = (int64_t)cfg_jpeg_q;
+            (void)param_get_i64(0, 0u, query, qlen, "quality", &qv);
+            if (qv < 10) qv = 10;
+            if (qv > 90) qv = 90;
+            sz = k32_camera_capture_jpeg(g_jpeg_buf, CAM_JPEG_CAP, (uint32_t)qv);
+            g_last_jpeg_sz = sz;
+        }
         if (sz <= 0) {
             ag_writer_t w;
             ag_w_init(&w, g_resp_buf, sizeof(g_resp_buf));
             ag_w_str(&w, "{\"ok\":false,\"error\":\"camera_unavailable\",\"code\":");
             ag_w_i64(&w, sz);
-            ag_w_str(&w, ",\"hint\":\"on mac-audio use GET /api/v1/nodes/esp32-d1177a/proxy/camera/snapshot or Mac webcam\"}");
+            ag_w_ch(&w, '}');
             k32_resp_begin(503, "application/json", 16u);
             k32_resp_write(g_resp_buf, w.len);
             k32_resp_end();
@@ -798,7 +933,7 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
             status = 400;
             ag_w_str(&w, "{\"ok\":false,\"error\":\"missing cy\"}");
         } else {
-            detect_result_t r = process_detection(cx, cy, bw, bh, conf, det_t_ms, present != 0, now_ms);
+            detect_result_t r = process_detection(cx, cy, bw, bh, conf, det_t_ms, present != 0, now_ms, "http_detect");
             ag_w_str(&w, "{\"ok\":true,\"tracked\":"); ag_w_str(&w, r.tracked ? "true" : "false");
             ag_w_str(&w, ",\"strum_fired\":"); ag_w_str(&w, r.strum_fired ? "true" : "false");
             ag_w_str(&w, ",\"dir\":\""); ag_w_str(&w, dir_name(r.strum_dir));
@@ -816,6 +951,11 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
     } else if (is_post && mem_eq(path, plen, "/config")) {
         float fv = 0.0f;
         int64_t iv = 0;
+        if (param_get_i64(body, blen, query, qlen, "auto_cam", &iv)) cfg_auto_cam = iv ? 1u : 0u;
+        if (param_get_i64(body, blen, query, qlen, "jpeg_q", &iv) && iv >= 10 && iv <= 90) cfg_jpeg_q = (uint32_t)iv;
+        if (param_get_i64(body, blen, query, qlen, "cam_rot", &iv)) {
+            if (iv == 0 || iv == 90 || iv == 180 || iv == 270) cfg_cam_rot = (uint32_t)iv;
+        }
         if (param_get_float(body, blen, query, qlen, "zone_y", &fv)) cfg_zone_y = clampf_local(fv, 0.10f, 0.90f);
         if (param_get_float(body, blen, query, qlen, "hyst_y", &fv)) cfg_hyst_y = clampf_local(fv, 0.01f, 0.30f);
         if (param_get_float(body, blen, query, qlen, "min_vy", &fv)) cfg_min_vy = clampf_local(fv, 0.05f, 10.0f);
@@ -829,18 +969,10 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
         if (param_get_i64(body, blen, query, qlen, "track_timeout_ms", &iv) && iv >= 50 && iv <= 5000) cfg_track_timeout_ms = (uint32_t)iv;
         if (param_get_i64(body, blen, query, qlen, "up_strum", &iv)) cfg_up_strum = iv ? 1u : 0u;
         if (param_get_i64(body, blen, query, qlen, "log_every", &iv) && iv >= 0 && iv <= 1000) cfg_log_every = (uint32_t)iv;
+        if (param_get_i64(body, blen, query, qlen, "reload_model", &iv) && iv) load_fist_model();
 
-        ag_writer_t lg;
-        ag_w_init(&lg, g_log_buf, sizeof(g_log_buf));
-        ag_w_str(&lg, "airguitar-cam-strum: t_ms="); ag_w_i64(&lg, now_ms);
-        ag_w_str(&lg, " ev=config zone_y="); w_f2(&lg, cfg_zone_y);
-        ag_w_str(&lg, " hyst_y="); w_f2(&lg, cfg_hyst_y);
-        ag_w_str(&lg, " min_vy="); w_f2(&lg, cfg_min_vy);
-        ag_w_str(&lg, " debounce_ms="); ag_w_u64(&lg, cfg_debounce_ms);
-        ag_w_str(&lg, " up_strum="); ag_w_u64(&lg, cfg_up_strum);
-        k32_log(g_log_buf, lg.len);
-
-        ag_w_str(&w, "{\"ok\":true,\"config\":");
+        ag_w_str(&w, "{\"ok\":true,\"model_source\":\""); ag_w_str(&w, model_src_name(g_model_source));
+        ag_w_str(&w, "\",\"config\":");
         write_config_json(&w);
         ag_w_ch(&w, '}');
     } else if (is_post && mem_eq(path, plen, "/reset")) {
@@ -875,7 +1007,7 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
         ag_w_ch(&w, '}');
     } else {
         status = 404;
-        ag_w_str(&w, "{\"ok\":false,\"error\":\"not_found\",\"endpoints\":[\"GET /status\",\"POST /detect\",\"POST /config\",\"POST /reset\",\"POST /strum\",\"GET /frame.jpg\"]}");
+        ag_w_str(&w, "{\"ok\":false,\"error\":\"not_found\",\"endpoints\":[\"GET /status\",\"GET /frame.jpg\",\"POST /detect\",\"POST /config\",\"POST /reset\",\"POST /strum\"]}");
     }
 
     k32_resp_begin(status, "application/json", 16u);

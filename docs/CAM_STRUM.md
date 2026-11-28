@@ -1,95 +1,96 @@
-# Camera + Fine-Tuned YOLO Fist-Movement Strumming (`airguitar-cam-strum`)
+# On-Device ESP-Mosaico Camera + Quantized Tiny-YOLO Fist Strumming (`airguitar-cam-strum`)
 
-`airguitar-cam-strum` adds a 4th WebAssembly pod and an Apple Silicon MPS-accelerated YOLO fist-tracking pipeline to the `geektar` air guitar cluster, allowing the player to strum by moving their right fist vertically through a virtual guitar-string zone instead of (or alongside) clicking AtomS3 Lite.
+`airguitar-cam-strum` runs **directly on ESP-Mosaico (`esp32-d1177a`)** alongside `airguitar-neck` (dual-core `PODCORES=2`, 28.5 MiB free PSRAM, separate `hardware.kube32.io/camera` grant) to detect right-hand fist strumming on-device with **zero Mac camera** and **zero serial-gateway image transfer bottleneck**.
 
-## Hardware & Topology Findings
-
-1. **ESP-Mosaico Camera Module (`esp32-d1177a`)**:
-   - The left-slot DVP CameraBoard (`hardware.kube32.io/camera: "true"`, `mosaico.kube32.io/slot-left: "camera"`, EEPROM `0x50`) is attached and healthy, with `hardware.kube32.io/camera` allocatable (`64`) completely independent of `airguitar-neck`'s `tft-display`/`touch`/`i2c-bus-0` claims.
-   - `default/mosaico-camera` Device serves live `1280x720` hardware-encoded JPEGs at:
-     `GET http://127.0.0.1:6443/api/v1/nodes/esp32-d1177a/proxy/camera/snapshot?quality=60`
-   - Measured latency over the USB serial gateway: **~950–1080 ms/frame** (~1 FPS, since Mosaico opens/closes DVP DMA per snapshot and transfers JPEG bytes over serial).
-2. **Mac Webcam (`mac-audio`)**:
-   - Captures at **30 FPS** (`640x480`), YOLO11n inference runs in **~8–14 ms** on Apple Silicon MPS, and `POST /detect` to `airguitar-cam-strum` on `mac-audio` (`127.0.0.1:17001`) has **0.6 ms average RTT** (vs ~171 ms RTT to `esp32-d1177a` over the serial gateway).
-3. **Pod Placement**:
-   - `manifests/airguitar-cam-strum.yaml` schedules `airguitar-cam-strum` onto `mac-audio` (`kube32.io/board: macos`) so real-time 30–60 FPS `POST /detect` kinematics run at sub-millisecond RTT with zero impact on `airguitar-neck` (`esp32-d1177a`).
-   - `airguitar-cam-strum` emits standard `airguitar.strum` events (`pods/common/airguitar_proto.h`) with `seq >= 100000` (preventing dedup-ring collisions with AtomS3 Lite's `1..99999` sequence space in `airguitar-synth`).
-   - On `mac-audio`, `airguitar-synth` receives `airguitar.strum` immediately and synthesizes the live fretted chord/strings streamed from `airguitar-neck` (`airguitar.state`, or `airguitar.play` when on a direct LAN/hotspot).
-   - The same Wasm binary also includes `GET /frame.jpg` via `k32_camera_capture_jpeg` if you ever re-target its `nodeSelector` to `kube32.io/board: esp-mosaico` with `hardware.kube32.io/camera: "1"` and capability `CAMERA`.
-
-## Architecture
+## On-Device Pipeline (ESP-Mosaico `esp32-d1177a`)
 
 ```
-Mac Webcam (30 FPS) ─┐
-                     ├─► ml/fist-yolo/detector.py (YOLO11n fine-tuned fist or pose fallback on MPS/ONNX)
-Mosaico CameraBoard ─┘            │  POST /detect {cx, cy, w, h, conf, t_ms}  (0.6 ms RTT)
-(GET /proxy/camera/snapshot)      ▼
-                     ┌──────────────────────────────────────┐
-                     │ Pod: airguitar-cam-strum (Wasm)      │
-                     │  • 1-Euro filter on (cx, cy) -> vy   │
-                     │  • Strum zone crossing (down & up)   │
-                     │  • Velocity gate + debounce + hyst   │
-                     │  • k32_event_emit("airguitar.strum") │
-                     └──────────────────┬───────────────────┘
-                                        │ kube32 CHANNEL_IPC (airguitar.strum)
-                                        ▼
-                      airguitar-neck (ESP-Mosaico) + airguitar-synth (Mac CoreAudio)
+ESP-Mosaico Left-Slot DVP CameraBoard (1280x720 YUV422)
+        │  k32_camera_capture_jpeg(quality=15)  (~25 KiB hardware JPEG)
+        ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Pod: airguitar-cam-strum (Wasm on esp32-d1177a, 512 KiB PSRAM)         │
+│  1. jpeg_dc.h     — Baseline JPEG DC-only decoder (0 IDCT, 0 AC math)  │
+│                     -> 48x32x3 int8 YCbCr (MAE ~1.1/255 vs OpenCV)     │
+│  2. tiny_yolo.h   — 5-layer quantized Tiny-YOLO-Fist-Int8 (15.1 KiB)   │
+│                     3->12->24->24->24->5 (6x4 YOLO grid, 0.56 MMACs)   │
+│                     Native 320 MHz k32_conv3x3_i8 + k32_quantize_i8    │
+│  3. cam_strum.c   — 1-Euro velocity filter (vy) + strum-zone crossing  │
+│                     + velocity gate + debounce + re-arm hysteresis     │
+│  4. k32_event_emit("airguitar.strum") -> <1 ms local to airguitar-neck │
+└─────────────────────────────────┬───────────────────────────────────────┘
+                                  ▼
+     airguitar-neck (esp32-d1177a: AMOLED flash + fret/string latch -> airguitar.play)
+                                  ▼
+     airguitar-synth (mac-audio: Karplus-Strong 6-string Mac CoreAudio sound)
 ```
 
-## Build & Deploy the 4th Pod
+## Model Details (`Tiny-YOLO-Fist-Int8`)
+
+- **Input**: `48 x 32 x 3` signed `int8` YCbCr (`[-127..+127]`, `in_scale = 1/127`). Using YCbCr straight from JPEG DC skips color conversion and gives lighting-invariant skin/fist chroma (`Cb`, `Cr`).
+- **Backbone + YOLO Head** (all executed via kube32 native `k32_conv3x3_i8` + `k32_quantize_i8` host kernels):
+  1. `Conv3x3(3 -> 12, s=2, p=1) + ReLU` (`24x16x12`)
+  2. `Conv3x3(12 -> 24, s=2, p=1) + ReLU` (`12x8x24`)
+  3. `Conv3x3(24 -> 24, s=2, p=1) + ReLU` (`6x4x24`)
+  4. `Conv3x3(24 -> 24, s=1, p=1) + ReLU` (`6x4x24`)
+  5. `Conv3x3(24 -> 5, s=1, p=1)` (`6x4x5` grid: `[obj_logit, tx, ty, tw, th]`)
+- **Size**: `15,100 B` packed int8 weights + per-channel float32 scales & biases — embedded directly in `airguitar-cam-strum.wasm` (`< 38 KiB` total Wasm, `< 52 KiB` rendered YAML — safely under the 60 KiB serial gateway request limit!).
+- **Hot-swappable Flash Blob**: On startup (or via `POST /config?reload_model=1`), the pod checks `k32_blob_open("fist-yolo-weights")` first and falls back automatically to the embedded trained weights.
+
+## Build & Deploy to ESP-Mosaico
 
 ```bash
-# 1. Compile pods/cam-strum -> build/airguitar-cam-strum.wasm
+# 1. Build on-device Wasm pod
 make -C pods/cam-strum KUBE32_ROOT=/Users/arterialist/Projects/kube32/.agents/session/mosaico/wt-kit
 
 # 2. Render inline base64 manifest -> build/airguitar-cam-strum.yaml
 python3 -c 'import base64; b=base64.b64encode(open("build/airguitar-cam-strum.wasm","rb").read()).decode(); open("build/airguitar-cam-strum.yaml","w").write(open("manifests/airguitar-cam-strum.yaml").read().replace("@airguitar-cam-strum.wasm",b))'
 
-# 3. Deploy alongside existing 3 pods (non-disruptive)
-kubectl --context mosaico apply -f build/airguitar-cam-strum.yaml
+# 3. Deploy onto esp32-d1177a (replace any old copy first)
+kubectl --context mosaico delete pod airguitar-cam-strum --ignore-not-found
+kubectl --context mosaico create -f build/airguitar-cam-strum.yaml
 kubectl --context mosaico get pods -o wide
 ```
 
-## Pod HTTP API (`http://127.0.0.1:17001`, `Host: airguitar-cam-strum`)
+## Pod HTTP API (`http://127.0.0.1:17000`, `-H "X-Kube32-Pod: default/airguitar-cam-strum"`)
 
 | Endpoint | Description |
 |---|---|
-| `GET /status` (or `/`) | Live fist tracking state, filtered `(cx, cy)`, `vy`, arming flags (`armed_down`, `armed_up`), strum counters, active config, camera info |
-| `POST /detect` | Ingest `{cx, cy, w, h, conf, t_ms, present}` (JSON body or query params), run 1-Euro kinematics, emit `airguitar.strum` on crossing |
-| `POST /config` | Live-tune `zone_y`, `hyst_y`, `min_vy`, `debounce_ms`, `up_strum`, `min_conf`, `min_cutoff`, `beta`, `d_cutoff`, `zone_x_min`, `zone_x_max`, `log_every` |
-| `POST /reset` | Reset 1-Euro filter & re-arm detector (`?emit_ctrl=1` to also emit `airguitar.control` reset) |
+| `GET /status` (or `/`) | Live `fps`, `capture_ms`, `decode_ms`, `infer_ms`, `total_ms`, `frames`, `model_loaded`, `model_source`, `last_conf`, `cx`, `cy`, `vy`, `strum_count`, `armed_down`, `armed_up`, `config`, `camera` |
+| `GET /frame.jpg` | Returns the last captured Mosaico hardware JPEG (`?fresh=1&quality=50` for an on-demand snapshot) |
+| `POST /config` | Live-tune `auto_cam` (`0/1`), `jpeg_q` (`10..90`), `cam_rot` (`0/90/180/270`), `zone_y`, `hyst_y`, `min_vy`, `min_conf`, `debounce_ms`, `track_timeout_ms`, `up_strum`, `log_every`, `reload_model=1` |
+| `POST /detect` | External/manual detection override `{cx, cy, w, h, conf, t_ms, present}` |
+| `POST /reset` | Reset 1-Euro filter & re-arm (`?emit_ctrl=1` to emit `airguitar.control` reset) |
 | `POST /strum` | Direct test strum trigger (`?up=1` for up-strum) |
-| `GET /frame.jpg` | Capture hardware JPEG via `k32_camera_capture_jpeg` when running on ESP-Mosaico (HTTP 503 hint on Mac) |
 
-## Running Real-Time Fist Strumming
+## 60-Second Fine-Tuning on Your Own Right Fist (ESP-Mosaico)
 
 ```bash
 cd ml/fist-yolo
 source .venv/bin/activate
 
-# Real-time 30+ FPS Mac webcam with live OpenCV HUD overlay:
-python detector.py --source webcam --flip --show
+# 1. Capture & auto-label ~60 frames of your right fist from Mosaico's CameraBoard
+python capture_mosaico_dataset.py --count 60 --show
 
-# Pull frames from ESP-Mosaico's left-slot CameraBoard instead:
-python detector.py --source mosaico --show
+# 2. Fine-tune Tiny-YOLO-Fist-Int8 on Apple Silicon MPS (~15s) -> exports .h and .bin
+python train_tiny_mosaico.py --data dataset_mosaico/dataset.yaml
+
+# 3a. Hot-swap weights into Mosaico flash blob (no Wasm rebuild required!):
+curl -X PUT --data-binary @runs/tiny_mosaico/fist_yolo_mosaico.bin \
+  http://127.0.0.1:6443/api/v1/nodes/esp32-d1177a/proxy/blobs/fist-yolo-weights
+curl -X POST http://127.0.0.1:17000/config?reload_model=1 \
+  -H "X-Kube32-Pod: default/airguitar-cam-strum"
+
+# 3b. Or bake into Wasm and redeploy:
+#     make -C ../../pods/cam-strum ... && kubectl --context mosaico create -f ...
 ```
 
-If no fine-tuned weights exist yet, `detector.py` automatically falls back to `yolo11n-pose.pt` on Apple Silicon MPS (tracking right-elbow -> right-wrist projected onto the right fist) so strumming works immediately out of the box.
+## Optional Mac Webcam Mode (`ml/fist-yolo/detector.py`)
 
-## 2-Minute Right-Fist Fine-Tuning Workflow
+`detector.py` (with `capture_dataset.py` + `train_fist_yolo.py` for full YOLO11n MPS/ONNX on Mac) also remains available and can feed `POST /detect` into `airguitar-cam-strum` whenever you want 30 FPS Mac-webcam strumming:
 
 ```bash
-cd ml/fist-yolo
-source .venv/bin/activate
-
-# 1. Auto-capture & auto-label ~150 frames of YOUR right fist (15-20 seconds)
-python capture_dataset.py --source webcam --flip --count 150 --show
-
-# 2. Fine-tune YOLO11n on Apple Silicon MPS (~60-90 seconds) + export ONNX
-python train_fist_yolo.py --base yolo11n.pt --epochs 25 --imgsz 320
-
-# 3. Run detector (automatically loads runs/fist/weights/best.pt!)
-python detector.py --source webcam --flip --show
-# Or run the exported ONNX model explicitly:
-python detector.py --source webcam --weights runs/fist/weights/best.onnx --show
+cd ml/fist-yolo && source .venv/bin/activate
+python detector.py --source webcam --flip --show \
+  --pod-url http://127.0.0.1:17000 --pod-header default/airguitar-cam-strum
 ```

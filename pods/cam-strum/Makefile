@@ -1,15 +1,15 @@
-# airguitar-cam-strum: Camera YOLO fist-movement strumming kinematics Wasm pod
+# airguitar-cam-strum: On-device ESP-Mosaico Camera + Tiny-YOLO-Fist-Int8 Wasm pod
 WASM_LD ?= $(firstword $(shell command -v wasm-ld 2>/dev/null) $(wildcard $(HOME)/.rustup/toolchains/*/lib/rustlib/*/bin/rust-lld))
 CLANG ?= $(if $(wildcard /opt/homebrew/opt/llvm@22/bin/clang),/opt/homebrew/opt/llvm@22/bin/clang,clang)
 KUBE32_ROOT ?= ../../..
 OUT ?= ../../build/airguitar-cam-strum.wasm
 
 CFLAGS = --target=wasm32 -Oz -nostdlib -ffreestanding -fno-exceptions -mcpu=mvp -msign-ext -mbulk-memory -Wall -Wextra -I$(KUBE32_ROOT)/include -I../common
-LDFLAGS = $(if $(findstring rust-lld,$(WASM_LD)),-flavor wasm) --no-entry --allow-undefined -z stack-size=8192 --initial-memory=262144 --max-memory=262144
+LDFLAGS = $(if $(findstring rust-lld,$(WASM_LD)),-flavor wasm) --no-entry --allow-undefined --strip-all -z stack-size=8192 --initial-memory=524288 --max-memory=524288
 
 all: $(OUT)
 
-build/cam_strum.o: cam_strum.c ../common/airguitar_proto.h $(KUBE32_ROOT)/include/runtime/k32_app_abi.h
+build/cam_strum.o: cam_strum.c jpeg_dc.h tiny_yolo.h fist_yolo_weights.h ../common/airguitar_proto.h $(KUBE32_ROOT)/include/runtime/k32_app_abi.h
 	@mkdir -p build
 	$(CLANG) $(CFLAGS) -c cam_strum.c -o $@
 
