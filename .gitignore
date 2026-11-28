@@ -6,3 +6,9 @@ pods/*/build/
 .DS_Store
 __pycache__/
 *.pyc
+.venv/
+ml/fist-yolo/dataset/
+ml/fist-yolo/dataset_smoke/
+ml/fist-yolo/runs/
+*.pt
+*.onnx
