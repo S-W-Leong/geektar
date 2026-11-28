@@ -35,7 +35,7 @@
 #define MAX_STAGGER_MS         220u     /* arpeggio stagger upper bound */
 #define KS_MAX_DELAY           384u     /* >= 22050 / 82.41 (~268 samples) */
 
-#define FALLBACK_DELAY_MS      40       /* wait for Mosaico airguitar.play before fallback */
+#define FALLBACK_DELAY_MS      150      /* offline-neck failsafe wait for airguitar.play before fallback */
 #define DEDUP_RING_SIZE        16u
 #define HIST_CAP               32u
 #define COACH_QUEUE_CAP        8u

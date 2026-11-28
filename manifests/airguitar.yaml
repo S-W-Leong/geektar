@@ -79,6 +79,7 @@ metadata:
     kube32.io/event-topics: "airguitar.control,airguitar.strum"
     kube32.io/tick-interval: "50ms"
     kube32.io/wasm-stack: "8Ki"
+    kube32.io/core: "0"
 spec:
   enableServiceLinks: false
   nodeSelector:
