@@ -4,22 +4,24 @@
  * Physics & signal processing pipeline:
  *   1. Mahony 6-DOF quaternion AHRS fuses BMI270 gyroscope + accelerometer to
  *      track the 3D gravity vector g_body in the device's own body frame.
- *      Adaptive accelerometer gating reduces accel feedback weight whenever
- *      ||a_meas|| deviates from 1g so linear neck slides never corrupt the
- *      estimated gravity vector.
+ *      Translation-aware accelerometer gating reduces accel feedback weight
+ *      whenever ||a_meas|| deviates from 1g OR when linear acceleration is
+ *      present without corresponding angular velocity, so horizontal neck
+ *      slides never trick the Mahony filter into tilting g_body.
  *   2. Subtract g_body from raw accelerometer to recover true linear
  *      acceleration in device body frame:
  *          a_lin_x = a_meas_x - g_body_x - bias_ax
  *      Regardless of how the user holds or rotates ESP-Mosaico (flat, tilted
  *      45 deg, vertical 90 deg, upside down), stationary a_lin_x == 0 and
  *      sliding along the device's local X axis yields pure linear acceleration.
- *   3. Calibration (first AtomS3 Lite click) snaps the quaternion directly to
- *      current gravity, captures g_ref and gyro bias, zeros linear accel bias,
- *      resets x_mm = 0, vx = 0, fret = 0, and marks calibrated = 1.
+ *   3. Calibration (first AtomS3 Lite click or HUD tap) snaps the quaternion
+ *      directly to current gravity, captures g_ref and gyro bias, zeros linear
+ *      accel bias, resets x_mm = 0, vx = 0, fret = 0, and marks calibrated = 1.
  *   4. Trapezoidal integration of deadzoned a_lin_x with Zero-Velocity Update
- *      (ZUPT) when stationary (low gyro rate + low linear accel) and gentle
- *      velocity damping prevents double-integration drift. Clamped to valid
- *      neck bounds [0, NECK_MAX_MM].
+ *      (ZUPT) when stationary and gentle velocity damping prevents drift.
+ *      Displacement x_mm is signed in [-neck_max_mm, +neck_max_mm] so sliding
+ *      in either +X or -X from the calibrated reference works naturally
+ *      regardless of 180 deg board orientation; fret maps from |x_filt_mm|.
  *   5. 1-Euro low-pass filter on x_mm + Schmitt-trigger hysteresis (65%/35%
  *      deadband around every fret boundary k + 0.5) guarantees zero chatter.
  *   6. 40 ms lookback ring buffer protects fret readout during strum impact.
@@ -31,36 +33,35 @@
 #include "../common/airguitar_proto.h"
 
 /* Default geometry & tuning constants */
-#define NT_DEFAULT_MM_PER_FRET   30.0f    /* 20 frets * 30 mm = 600 mm guitar neck */
-#define NT_NECK_MIN_MM           0.0f
-#define NT_NECK_MAX_MM           (NT_DEFAULT_MM_PER_FRET * (float)AG_MAX_FRET)
+#define NT_DEFAULT_MM_PER_FRET   25.0f    /* 20 frets * 25 mm = 500 mm comfortable air neck */
 #define NT_GRAVITY_DEFAULT       9.80665f
 
-/* Mahony AHRS gains */
-#define NT_MAHONY_KP             2.2f
-#define NT_MAHONY_KI             0.04f
+/* Mahony AHRS gains: gyro drives fast rotations; slow accel correction avoids
+ * mistaking horizontal linear slides for gravity tilt. */
+#define NT_MAHONY_KP             0.45f
+#define NT_MAHONY_KI             0.02f
 
-/* ZUPT & deadzone thresholds */
-#define NT_ACCEL_DEADZONE_MS2    0.16f    /* ignore micro-jitter < 0.16 m/s^2 */
-#define NT_ZUPT_GYRO_RADS        0.14f    /* stationary gyro norm threshold */
-#define NT_ZUPT_ALIN_X_MS2       0.25f    /* stationary local-X linear accel threshold */
-#define NT_ZUPT_ALIN_NORM_MS2    0.45f    /* stationary total linear accel threshold */
-#define NT_ZUPT_HOLD_MS          50.0f    /* ms stationary before ZUPT clamps vx */
-#define NT_ZUPT_ZERO_MS          120.0f   /* ms stationary before vx = 0 */
+/* ZUPT & deadzone thresholds (tuned to real ESP-Mosaico BMI270 ~0.02 m/s^2 RMS noise) */
+#define NT_ACCEL_DEADZONE_MS2    0.10f    /* 5x above BMI270 noise floor */
+#define NT_ZUPT_GYRO_RADS        0.15f    /* stationary gyro norm threshold */
+#define NT_ZUPT_ALIN_X_MS2       0.18f    /* stationary local-X linear accel threshold */
+#define NT_ZUPT_ALIN_NORM_MS2    0.38f    /* stationary total linear accel threshold */
+#define NT_ZUPT_HOLD_MS          90.0f    /* ~4 samples @ 45 Hz -> never fires mid-slide */
+#define NT_ZUPT_ZERO_MS          180.0f   /* ms stationary before vx = 0 */
 #define NT_MAX_VEL_MS            2.5f     /* physical hand speed clamp (m/s) */
-#define NT_VEL_DAMP_RATE         0.45f    /* mild motion damping (1/s) */
+#define NT_VEL_DAMP_RATE         0.35f    /* mild motion damping (1/s) */
 
 /* 1-Euro filter parameters */
-#define NT_EURO_MIN_CUTOFF_HZ    1.8f
-#define NT_EURO_BETA             0.015f
+#define NT_EURO_MIN_CUTOFF_HZ    2.2f
+#define NT_EURO_BETA             0.02f
 #define NT_EURO_D_CUTOFF_HZ      1.0f
 
 /* Schmitt-trigger hysteresis around fret boundary k + 0.5:
- * step up at k + 0.65, step down at k - 0.35 (deadband = 0.30 frets) */
+ * step up at k + 0.65, step down at (k - 1) + 0.35 (deadband = 0.30 frets) */
 #define NT_HYST_UP               0.65f
 #define NT_HYST_DOWN             0.35f
 
-/* Lookback ring buffer (8 slots @ 10 ms = 80 ms history; default lookup 40 ms) */
+/* Lookback ring buffer (8 slots @ ~15-25 ms = 120-200 ms history; default lookup 40 ms) */
 #define NT_RING_SIZE             8u
 #define NT_LOOKBACK_MS           40
 
@@ -99,7 +100,7 @@ typedef struct {
     /* Baseline gravity captured at calibration (for logs/status) */
     float cal_gx, cal_gy, cal_gz;
 
-    /* Kinematics along local X axis */
+    /* Kinematics along local X axis (signed: -neck_max_mm .. +neck_max_mm) */
     float vx_ms;             /* velocity along local X (m/s) */
     float x_raw_mm;          /* raw integrated displacement (mm) */
     float x_filt_mm;         /* 1-Euro filtered displacement (mm) */
@@ -131,14 +132,12 @@ static inline float nt_clampf(float x, float lo, float hi) {
 }
 
 static inline float nt_euro_alpha(float cutoff_hz, float dt_s) {
-    /* alpha = 1 / (1 + tau / dt), tau = 1 / (2 * pi * cutoff) */
     float tau = 1.0f / (6.2831853f * cutoff_hz);
     return 1.0f / (1.0f + tau / dt_s);
 }
 
 static inline void nt_update_gravity_from_q(neck_tracker_t* t) {
     float qw = t->qw, qx = t->qx, qy = t->qy, qz = t->qz;
-    /* World +Z (0, 0, 1) rotated into body frame by q* */
     float ux = 2.0f * (qx * qz - qw * qy);
     float uy = 2.0f * (qw * qx + qy * qz);
     float uz = qw * qw - qx * qx - qy * qy + qz * qz;
@@ -164,11 +163,7 @@ static inline void nt_normalize_q(neck_tracker_t* t) {
     nt_update_gravity_from_q(t);
 }
 
-/* Snap quaternion q so that body-frame up vector equals normalized (ax, ay, az).
- * In body frame, world +Z maps to:
- *   u = (2*(qx*qz - qw*qy), 2*(qw*qx + qy*qz), qw^2 - qx^2 - qy^2 + qz^2).
- * Shortest-arc quaternion from u_body = (ax, ay, az) to world +Z (0, 0, 1):
- *   q = normalize([1 + az, ay, -ax, 0])  (verified: u_x = -2*qw*qy = ax, u_y = 2*qw*qx = ay!) */
+/* Snap quaternion q so that body-frame up vector equals normalized (ax, ay, az). */
 static inline void nt_align_to_accel(neck_tracker_t* t, float ax, float ay, float az) {
     float n = nt_sqrtf(ax * ax + ay * ay + az * az);
     if (n < 1.0f) return;
@@ -177,7 +172,6 @@ static inline void nt_align_to_accel(neck_tracker_t* t, float ax, float ay, floa
     float uz = az / n;
 
     if (uz < -0.9999f) {
-        /* 180 deg inverted: rotate 180 deg around X axis */
         t->qw = 0.0f;
         t->qx = 1.0f;
         t->qy = 0.0f;
@@ -214,15 +208,17 @@ static inline void nt_ring_fill(neck_tracker_t* t, int64_t now_ms) {
     t->ring_head = 0u;
 }
 
+/* Map |x_mm| to fret 0..AG_MAX_FRET so sliding either +X or -X from the
+ * calibrated reference smoothly traverses frets regardless of 180 deg flip. */
 static inline void nt_update_frets(neck_tracker_t* t) {
     float mm_f = t->mm_per_fret > 1.0f ? t->mm_per_fret : NT_DEFAULT_MM_PER_FRET;
-    float raw_f = nt_clampf(t->x_raw_mm / mm_f, 0.0f, (float)AG_MAX_FRET);
+    float raw_f = nt_clampf(nt_fabsf(t->x_raw_mm) / mm_f, 0.0f, (float)AG_MAX_FRET);
     int32_t rf = (int32_t)(raw_f + 0.5f);
     if (rf < 0) rf = 0;
     if (rf > (int32_t)AG_MAX_FRET) rf = (int32_t)AG_MAX_FRET;
     t->raw_fret = (uint8_t)rf;
 
-    float fret_f = nt_clampf(t->x_filt_mm / mm_f, 0.0f, (float)AG_MAX_FRET);
+    float fret_f = nt_clampf(nt_fabsf(t->x_filt_mm) / mm_f, 0.0f, (float)AG_MAX_FRET);
     uint8_t f = t->fret;
     while (f < AG_MAX_FRET && fret_f >= (float)f + NT_HYST_UP) {
         f++;
@@ -301,7 +297,7 @@ static inline void nt_reset(neck_tracker_t* t, int64_t now_ms) {
 
 /* Direct position set (used by HTTP /sim endpoint for E2E testing) */
 static inline void nt_set_sim_position(neck_tracker_t* t, float x_mm, int64_t now_ms) {
-    x_mm = nt_clampf(x_mm, NT_NECK_MIN_MM, t->neck_max_mm);
+    x_mm = nt_clampf(x_mm, -t->neck_max_mm, t->neck_max_mm);
     t->vx_ms = 0.0f;
     t->prev_a_eff = 0.0f;
     t->x_raw_mm = x_mm;
@@ -318,7 +314,7 @@ static inline void nt_update_imu(neck_tracker_t* t,
                                  float gx, float gy, float gz,
                                  float dt_s, int64_t now_ms) {
     if (dt_s < 0.002f) dt_s = 0.002f;
-    if (dt_s > 0.050f) dt_s = 0.050f;
+    if (dt_s > 0.060f) dt_s = 0.060f;
 
     t->ax_meas = ax;
     t->ay_meas = ay;
@@ -338,19 +334,36 @@ static inline void nt_update_imu(neck_tracker_t* t,
         }
     }
 
-    /* 1. Mahony quaternion update with adaptive accel gating */
-    float wx = gx - t->bgx;
-    float wy = gy - t->bgy;
-    float wz = gz - t->bgz;
+    float wx_raw = gx - t->bgx;
+    float wy_raw = gy - t->bgy;
+    float wz_raw = gz - t->bgz;
+    float gyro_norm = nt_sqrtf(wx_raw * wx_raw + wy_raw * wy_raw + wz_raw * wz_raw);
+
+    /* Pre-update linear accel estimate for translation-aware Mahony gating */
+    float pre_lx = ax - t->gx_body;
+    float pre_ly = ay - t->gy_body;
+    float pre_lz = az - t->gz_body;
+    float pre_lin_norm = nt_sqrtf(pre_lx * pre_lx + pre_ly * pre_ly + pre_lz * pre_lz);
+
+    /* 1. Mahony quaternion update with translation-aware accel gating */
+    float wx = wx_raw;
+    float wy = wy_raw;
+    float wz = wz_raw;
 
     float a_norm = nt_sqrtf(ax * ax + ay * ay + az * az);
     if (a_norm > 1.0f) {
-        /* Smooth trust weight: 1.0 near 1g, down to 0.02 during strong linear accel */
         float dev = nt_fabsf(a_norm - t->g_ref);
         float w_a = 1.0f;
-        if (dev > 0.8f) {
-            w_a = 1.0f - (dev - 0.8f) * 0.49f;
-            if (w_a < 0.02f) w_a = 0.02f;
+        /* Gate down when magnitude leaves 1g OR when translating without rotating */
+        if (dev > 0.25f) {
+            float w1 = 1.0f - (dev - 0.25f) * 0.80f;
+            if (w1 < 0.02f) w1 = 0.02f;
+            w_a = w1;
+        }
+        if (gyro_norm < 0.20f && pre_lin_norm > 0.30f) {
+            float w2 = 1.0f - (pre_lin_norm - 0.30f) * 1.20f;
+            if (w2 < 0.02f) w2 = 0.02f;
+            if (w2 < w_a) w_a = w2;
         }
 
         float inv_a = 1.0f / a_norm;
@@ -358,13 +371,11 @@ static inline void nt_update_imu(neck_tracker_t* t,
         float ay_u = ay * inv_a;
         float az_u = az * inv_a;
 
-        /* Predicted unit gravity in body frame */
         float qw = t->qw, qx = t->qx, qy = t->qy, qz = t->qz;
         float vx = 2.0f * (qx * qz - qw * qy);
         float vy = 2.0f * (qw * qx + qy * qz);
         float vz = qw * qw - qx * qx - qy * qy + qz * qz;
 
-        /* Cross product error: e = a_u x v */
         float ex = (ay_u * vz - az_u * vy);
         float ey = (az_u * vx - ax_u * vz);
         float ez = (ax_u * vy - ay_u * vx);
@@ -381,7 +392,6 @@ static inline void nt_update_imu(neck_tracker_t* t,
         wz += NT_MAHONY_KP * w_a * ez + t->ez_int;
     }
 
-    /* Quaternion derivative q_dot = 0.5 * q (x) (0, wx, wy, wz) */
     float qw = t->qw, qx = t->qx, qy = t->qy, qz = t->qz;
     float half_dt = 0.5f * dt_s;
     t->qw = qw + (-qx * wx - qy * wy - qz * wz) * half_dt;
@@ -396,16 +406,8 @@ static inline void nt_update_imu(neck_tracker_t* t,
     float a_lin_z = (az - t->gz_body);
     t->a_lin_x = a_lin_x;
 
-    if (!t->calibrated) {
-        return;
-    }
-
-    /* 3. Stationary detection & Zero-Velocity Update (ZUPT) */
-    float gyro_norm = nt_sqrtf((gx - t->bgx) * (gx - t->bgx) +
-                               (gy - t->bgy) * (gy - t->bgy) +
-                               (gz - t->bgz) * (gz - t->bgz));
+    /* 3. Stationary detection (tracked even before calibration for live status + bias) */
     float alin_norm = nt_sqrtf(a_lin_x * a_lin_x + a_lin_y * a_lin_y + a_lin_z * a_lin_z);
-
     if (gyro_norm < NT_ZUPT_GYRO_RADS &&
         nt_fabsf(a_lin_x) < NT_ZUPT_ALIN_X_MS2 &&
         alin_norm < NT_ZUPT_ALIN_NORM_MS2) {
@@ -416,7 +418,20 @@ static inline void nt_update_imu(neck_tracker_t* t,
     }
     t->is_stationary = (t->stationary_ms >= NT_ZUPT_HOLD_MS) ? 1u : 0u;
 
-    /* 4. Deadzoned local-X acceleration -> velocity -> displacement (mm) */
+    if (t->is_stationary) {
+        /* Very slow stationary bias tracking for rock-solid zero */
+        float res_x = ax - t->gx_body;
+        t->bax = nt_clampf(t->bax + 0.015f * (res_x - t->bax), -0.5f, 0.5f);
+        t->bgx += 0.005f * (gx - t->bgx);
+        t->bgy += 0.005f * (gy - t->bgy);
+        t->bgz += 0.005f * (gz - t->bgz);
+    }
+
+    if (!t->calibrated) {
+        return;
+    }
+
+    /* 4. Deadzoned local-X acceleration -> velocity -> signed displacement (mm) */
     float a_neck = t->neck_sign * a_lin_x;
     float a_eff = 0.0f;
     if (a_neck > NT_ACCEL_DEADZONE_MS2) {
@@ -430,7 +445,6 @@ static inline void nt_update_imu(neck_tracker_t* t,
     t->prev_a_eff = a_eff;
 
     if (t->is_stationary) {
-        /* ZUPT: bleed velocity swiftly to zero & slowly track tiny residual bias */
         if (t->stationary_ms >= NT_ZUPT_ZERO_MS) {
             vx_new = 0.0f;
             t->prev_a_eff = 0.0f;
@@ -438,10 +452,7 @@ static inline void nt_update_imu(neck_tracker_t* t,
             vx_new *= 0.45f;
             if (nt_fabsf(vx_new) < 0.005f) vx_new = 0.0f;
         }
-        float res_x = ax - t->gx_body;
-        t->bax = nt_clampf(t->bax + 0.015f * (res_x - t->bax), -0.5f, 0.5f);
     } else {
-        /* Gentle motion damping to suppress slow drift */
         vx_new /= (1.0f + NT_VEL_DAMP_RATE * dt_s);
     }
 
@@ -450,9 +461,9 @@ static inline void nt_update_imu(neck_tracker_t* t,
     t->vx_ms = vx_new;
     t->x_raw_mm += dx_mm;
 
-    /* Rail clamping with anti-windup */
-    if (t->x_raw_mm <= NT_NECK_MIN_MM) {
-        t->x_raw_mm = NT_NECK_MIN_MM;
+    /* Bi-directional rail clamping [-neck_max_mm, +neck_max_mm] with anti-windup */
+    if (t->x_raw_mm <= -t->neck_max_mm) {
+        t->x_raw_mm = -t->neck_max_mm;
         if (t->vx_ms < 0.0f) t->vx_ms = 0.0f;
     } else if (t->x_raw_mm >= t->neck_max_mm) {
         t->x_raw_mm = t->neck_max_mm;
