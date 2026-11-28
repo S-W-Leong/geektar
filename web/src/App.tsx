@@ -58,6 +58,8 @@ interface ActiveRecordingSession {
   beatMs: number;
   durationMs: number;
   strokes: StrokeRecord[];
+  seenSeqs: Set<number>;
+  isBridgeBacked: boolean;
   finishTimer: number | null;
 }
 
@@ -381,51 +383,59 @@ export function App() {
     [],
   );
 
-  const recordBrowserStroke = useCallback((chordName: string, frets: number[], strength = 0.72) => {
-    const rec = recordingRef.current;
-    if (!rec) return;
-    const now = performance.now();
-    const atMs = Math.max(0, Math.round(now - rec.startTimeMs));
-    const barDurationMs = rec.passage.beats_per_bar * rec.beatMs;
-    const barOffset = Math.min(
-      rec.barRange[1] - rec.barRange[0],
-      Math.max(0, Math.floor((atMs + 220) / barDurationMs)),
-    );
-    const bar = rec.barRange[0] + barOffset;
-    const expected =
-      rec.passage.chords.find((c) => c.bar === bar)?.sound ||
-      rec.passage.chords[0]?.sound ||
-      'G';
-    const notes = notesForFrets(frets);
-    const detected = chordName || detectChordFromNotes(notes) || 'Custom';
+  const recordBrowserStroke = useCallback(
+    (chordName: string, frets: number[], strength = 0.72, seq?: number) => {
+      const rec = recordingRef.current;
+      if (!rec) return;
+      if (typeof seq === 'number') {
+        if (rec.seenSeqs.has(seq)) return;
+        rec.seenSeqs.add(seq);
+      }
+      const now = performance.now();
+      const atMs = Math.max(0, Math.round(now - rec.startTimeMs));
+      const barDurationMs = rec.passage.beats_per_bar * rec.beatMs;
+      const barOffset = Math.min(
+        rec.barRange[1] - rec.barRange[0],
+        Math.max(0, Math.floor((atMs + 220) / barDurationMs)),
+      );
+      const bar = rec.barRange[0] + barOffset;
+      const expected =
+        rec.passage.chords.find((c) => c.bar === bar)?.sound ||
+        rec.passage.chords[0]?.sound ||
+        'G';
+      const notes = notesForFrets(frets);
+      const detected = chordName || detectChordFromNotes(notes) || 'Custom';
 
-    const stroke: StrokeRecord = {
-      bar,
-      beat: 1,
-      at_ms: atMs,
-      expected_chord: expected,
-      played_chord: detected,
-      timing_offset_ms: Math.round(atMs - barOffset * barDurationMs),
-      direction: 'down',
-      strength,
-      frets: [...frets],
-      strings_mask: maskFromFrets(frets),
-      notes,
-      calibrated: true,
-      matches_expected_chord: detected.toLowerCase() === expected.toLowerCase(),
-    };
+      const stroke: StrokeRecord = {
+        seq,
+        bar,
+        beat: 1,
+        at_ms: atMs,
+        expected_chord: expected,
+        played_chord: detected,
+        timing_offset_ms: Math.round(atMs - barOffset * barDurationMs),
+        direction: 'down',
+        strength,
+        frets: [...frets],
+        strings_mask: maskFromFrets(frets),
+        notes,
+        calibrated: true,
+        matches_expected_chord: detected.toLowerCase() === expected.toLowerCase(),
+      };
 
-    rec.strokes.push(stroke);
-    setActiveBar(bar);
+      rec.strokes.push(stroke);
+      setActiveBar(bar);
 
-    setTakes((prev) =>
-      prev.map((t) =>
-        t.take_id === rec.takeId
-          ? { ...t, strokes: [...rec.strokes], status: 'recording' }
-          : t,
-      ),
-    );
-  }, []);
+      setTakes((prev) =>
+        prev.map((t) =>
+          t.take_id === rec.takeId
+            ? { ...t, strokes: [...rec.strokes], status: 'recording' }
+            : t,
+        ),
+      );
+    },
+    [],
+  );
 
   const handleStrum = useCallback(() => {
     guitarSynth.strumFrets(activeFrets, { staggerMs: 16 });
@@ -519,15 +529,18 @@ export function App() {
     );
     setSelectedTakeId(session.takeId);
 
-    // Sync with MCP review_take so backend & voice coach see the exact take
+    // Sync with MCP review_take:
+    // - On local hardware bridge, omit `strokes` so the bridge grades authoritative `source="player"` + `POST /api/strum` events (never coach count-in).
+    // - In stateless Vercel standalone mode, pass the client-captured strokes.
     try {
+      const reviewArgs: Record<string, unknown> = { take_id: session.takeId };
+      if (!session.isBridgeBacked) {
+        reviewArgs.strokes = localEval.strokes;
+      }
       const reviewed = await mcpClient.callTool<Record<string, unknown>>(
         endpointConfigRef.current,
         'review_take',
-        {
-          take_id: session.takeId,
-          strokes: localEval.strokes,
-        },
+        reviewArgs,
       );
       if (reviewed && typeof reviewed === 'object') {
         const reviewedStrokes = Array.isArray(reviewed.strokes)
@@ -552,7 +565,11 @@ export function App() {
               ? {
                   ...t,
                   status,
-                  strokes: reviewedStrokes.length ? reviewedStrokes : t.strokes,
+                  strokes: session.isBridgeBacked
+                    ? reviewedStrokes
+                    : reviewedStrokes.length
+                      ? reviewedStrokes
+                      : t.strokes,
                   cue,
                   accuracy_pct: accuracy,
                 }
@@ -688,11 +705,23 @@ export function App() {
         applySelectedChord(firstChord, false);
       }
 
-      // Play 3-beat count-in via Karplus-Strong
-      await guitarSynth.playCountIn(beatMs, (tick) => {
-        setCountInTick(tick);
-      });
-      setCountInTick(null);
+      const isBridgeBacked =
+        endpointConfigRef.current.preset === 'local' ||
+        bridgeDetected ||
+        hardwareConnected;
+
+      if (!isBridgeBacked) {
+        // Standalone browser mode plays 3-beat count-in via Karplus-Strong
+        await guitarSynth.playCountIn(beatMs, (tick) => {
+          setCountInTick(tick);
+        });
+        setCountInTick(null);
+      } else {
+        // Local bridge cues the passage + 3 count-in notes on Mac CoreAudio before recording starts
+        await new Promise<void>((resolve) => {
+          window.setTimeout(resolve, durationMs + Math.round(beatMs * 3) + 500);
+        });
+      }
 
       const session: ActiveRecordingSession = {
         takeId,
@@ -704,6 +733,8 @@ export function App() {
         beatMs,
         durationMs,
         strokes: [],
+        seenSeqs: new Set<number>(),
+        isBridgeBacked,
         finishTimer: null,
       };
       recordingRef.current = session;
@@ -728,7 +759,7 @@ export function App() {
 
       return { takeId, takeNumber, durationMs };
     },
-    [applySelectedChord, currentPassage, finishRecordingTake, mcpClient, selectedPassageId, speed],
+    [applySelectedChord, bridgeDetected, currentPassage, finishRecordingTake, hardwareConnected, mcpClient, selectedPassageId, speed],
   );
 
   const handleReviewLatest = useCallback(async () => {
@@ -738,21 +769,32 @@ export function App() {
     }
     const latest = takesRef.current[takesRef.current.length - 1];
     if (!latest) return;
+    const isBridgeBacked =
+      endpointConfigRef.current.preset === 'local' || bridgeDetected || hardwareConnected;
     try {
+      const reviewArgs: Record<string, unknown> = { take_id: latest.take_id };
+      if (!isBridgeBacked) {
+        reviewArgs.strokes = latest.strokes;
+      }
       const reviewed = await mcpClient.callTool<Record<string, unknown>>(
         endpointConfigRef.current,
         'review_take',
-        {
-          take_id: latest.take_id,
-          strokes: latest.strokes,
-        },
+        reviewArgs,
       );
       if (reviewed && typeof reviewed === 'object') {
+        const reviewedStrokes = Array.isArray(reviewed.strokes)
+          ? (reviewed.strokes as StrokeRecord[])
+          : undefined;
         setTakes((prev) =>
           prev.map((t) =>
             t.take_id === latest.take_id
               ? {
                   ...t,
+                  status:
+                    typeof reviewed.status === 'string'
+                      ? (reviewed.status as TakeRecord['status'])
+                      : t.status,
+                  strokes: reviewedStrokes ?? t.strokes,
                   cue:
                     typeof reviewed.coaching_cue === 'string'
                       ? reviewed.coaching_cue
@@ -769,7 +811,7 @@ export function App() {
     } catch {
       // keep existing review
     }
-  }, [finishRecordingTake, mcpClient]);
+  }, [bridgeDetected, finishRecordingTake, hardwareConnected, mcpClient]);
 
   // Execute MCP tools invoked directly by Gemini Live in Vercel Direct Mode
   const handleDirectCoachToolCall = useCallback(
@@ -861,9 +903,11 @@ export function App() {
             ? args.take_id
             : takesRef.current[takesRef.current.length - 1]?.take_id;
         const localTake = takesRef.current.find((t) => t.take_id === targetId);
+        const isBridgeBacked =
+          endpointConfigRef.current.preset === 'local' || bridgeDetected || hardwareConnected;
         const callArgs: Record<string, unknown> = { ...args };
         if (targetId) callArgs.take_id = targetId;
-        if (localTake) callArgs.strokes = localTake.strokes;
+        if (localTake && !isBridgeBacked) callArgs.strokes = localTake.strokes;
 
         try {
           const result = await mcpClient.callTool<Record<string, unknown>>(
@@ -905,9 +949,11 @@ export function App() {
     },
     [
       applySelectedChord,
+      bridgeDetected,
       finishRecordingTake,
       handlePlayDemo,
       handleStartTake,
+      hardwareConnected,
       mcpClient,
       selectedPassageId,
     ],
@@ -1062,14 +1108,31 @@ export function App() {
       es.addEventListener('strum', (ev) => {
         try {
           const data = JSON.parse((ev as MessageEvent).data) as Record<string, unknown>;
+          const src = String(data.source || '').toLowerCase();
+          const origin = String(data.origin || '').toLowerCase();
+          // Strictly ignore coach demo chords & count-in clicks so they are never graded as student strums.
+          if (src === 'coach' || origin.includes('coach') || origin.includes('demo')) {
+            return;
+          }
           setLastStrumFlash((n) => n + 1);
+          // Only record physical hardware strums (`source === 'player'`) into the active take;
+          // browser clicks (`source === 'browser'`) are already recorded directly by handleStrum().
+          if (src !== 'player') {
+            return;
+          }
           if (Array.isArray(data.frets)) {
             const frets = data.frets as number[];
             const chord =
               typeof data.chord === 'string' && data.chord
                 ? data.chord
                 : detectChordFromNotes(notesForFrets(frets)) || '';
-            recordBrowserStroke(chord, frets, typeof data.strength === 'number' ? data.strength : 0.72);
+            const seq = typeof data.seq === 'number' ? data.seq : undefined;
+            recordBrowserStroke(
+              chord,
+              frets,
+              typeof data.strength === 'number' ? data.strength : 0.72,
+              seq,
+            );
           }
         } catch {
           // ignore
@@ -1206,9 +1269,9 @@ export function App() {
 
       liveClientRef.current = client;
       try {
-        await client.start(withMic);
+        await client.start({ withMic });
         setCoachActive(true);
-        setCoachMuted(!withMic);
+        setCoachMuted(client.isMuted());
       } catch (err) {
         liveClientRef.current = null;
         setCoachActive(false);
@@ -1231,10 +1294,16 @@ export function App() {
     setSpeakerLevel(0);
   }, []);
 
-  const toggleMute = useCallback(() => {
-    const next = !coachMuted;
-    setCoachMuted(next);
-    liveClientRef.current?.setMuted(next);
+  const toggleMute = useCallback(async () => {
+    const client = liveClientRef.current;
+    if (!client) return;
+    if (coachMuted) {
+      const ok = await client.enableMic();
+      setCoachMuted(!ok);
+    } else {
+      client.setMuted(true);
+      setCoachMuted(true);
+    }
   }, [coachMuted]);
 
   const handleSendTextToCoach = useCallback(
@@ -1486,7 +1555,7 @@ export function App() {
             errorMessage={coachError}
             onStartVoice={() => void startVoiceCoach(true)}
             onStopVoice={stopVoiceCoach}
-            onToggleMute={toggleMute}
+            onToggleMute={() => void toggleMute()}
             onSendText={(t) => void handleSendTextToCoach(t)}
           />
         </div>

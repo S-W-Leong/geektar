@@ -236,46 +236,58 @@ export class GeminiLiveCoachClient {
     return this.muted;
   }
 
-  public async start(withMic = true): Promise<void> {
+  public async start(opts: boolean | { withMic?: boolean } = true): Promise<void> {
     if (this.active) return;
+    const withMic = typeof opts === 'boolean' ? opts : opts.withMic !== false;
     this.opts.onState('connecting', 'Connecting');
 
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
 
-    if (withMic) {
-      try {
-        this.micStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            channelCount: 1,
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
-      } catch (err) {
-        this.opts.onState('error', 'Mic blocked');
-        throw new Error(
-          err instanceof Error
-            ? `Microphone access is needed for hands-free coaching (${err.message}).`
-            : 'Microphone access denied.',
-        );
-      }
-    }
-
     this.playCtx = new AudioCtx({ sampleRate: 24000 });
-    await this.playCtx.resume();
+    void this.playCtx.resume().catch(() => {});
     this.nextPlayTime = this.playCtx.currentTime;
 
+    // Connect WebSocket FIRST so text prompts and playback work immediately without blocking on mic prompts.
     if (this.mode === 'bridge') {
       await this.connectBridge();
     } else {
       await this.connectDirect();
     }
 
+    if (withMic) {
+      await this.enableMic();
+    } else {
+      this.muted = true;
+    }
+  }
+
+  public async enableMic(): Promise<boolean> {
     if (this.micStream) {
+      this.muted = false;
+      return true;
+    }
+    try {
+      this.micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
       await this.startMicCapture();
+      this.muted = false;
+      return true;
+    } catch (err) {
+      this.muted = true;
+      const msg =
+        err instanceof Error
+          ? `Microphone unavailable (${err.message}) — text & voice playback stay active.`
+          : 'Microphone unavailable — text & voice playback stay active.';
+      this.opts.onError(msg);
+      return false;
     }
   }
 
@@ -290,6 +302,25 @@ export class GeminiLiveCoachClient {
       ws.binaryType = 'arraybuffer';
       this.ws = ws;
       let settled = false;
+      const connectTimer = window.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          reject(new Error('Timed out connecting to Geektar bridge on ' + base));
+        }
+      }, 12000);
+
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(connectTimer);
+        if (err) reject(err);
+        else resolve();
+      };
 
       ws.onmessage = (ev) => {
         if (ev.data instanceof ArrayBuffer) {
@@ -304,18 +335,12 @@ export class GeminiLiveCoachClient {
         }
         const type = String(msg.type || '');
         if (type === 'ready') {
-          if (!settled) {
-            settled = true;
-            resolve();
-          }
           this.active = true;
           this.opts.onState('listening', 'Listening');
+          finish();
         } else if (type === 'error') {
           const message = String(msg.message || 'Voice coach connection error');
-          if (!settled) {
-            settled = true;
-            reject(new Error(message));
-          }
+          finish(new Error(message));
           this.opts.onError(message);
         } else if (type === 'closed' || type === 'offline') {
           this.opts.onState('idle', 'Ready');
@@ -346,13 +371,14 @@ export class GeminiLiveCoachClient {
       };
 
       ws.onerror = () => {
-        if (!settled) {
-          settled = true;
-          reject(new Error('Could not connect to local Geektar bridge on ' + base));
-        }
+        finish(new Error('Could not connect to local Geektar bridge on ' + base));
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
+        if (!settled) {
+          finish(new Error(ev.reason || `Bridge voice socket closed (code ${ev.code})`));
+          return;
+        }
         if (this.active) {
           this.active = false;
           this.opts.onState('idle', 'Ready');
@@ -388,6 +414,25 @@ export class GeminiLiveCoachClient {
       const ws = new WebSocket(tokenData.wsUrl as string);
       this.ws = ws;
       let settled = false;
+      const connectTimer = window.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          reject(new Error('Timed out connecting to Gemini Live session.'));
+        }
+      }, 12000);
+
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(connectTimer);
+        if (err) reject(err);
+        else resolve();
+      };
 
       ws.onopen = () => {
         const setupFrame = {
@@ -438,12 +483,9 @@ export class GeminiLiveCoachClient {
         }
 
         if ('setupComplete' in msg) {
-          if (!settled) {
-            settled = true;
-            this.active = true;
-            this.opts.onState('listening', 'Listening');
-            resolve();
-          }
+          this.active = true;
+          this.opts.onState('listening', 'Listening');
+          finish();
           return;
         }
 
@@ -506,8 +548,7 @@ export class GeminiLiveCoachClient {
 
       ws.onerror = () => {
         if (!settled) {
-          settled = true;
-          reject(new Error('Voice WebSocket failed to connect.'));
+          finish(new Error('Voice WebSocket failed to connect.'));
         } else {
           this.opts.onError('Voice connection interrupted.');
         }
@@ -515,8 +556,7 @@ export class GeminiLiveCoachClient {
 
       ws.onclose = (ev) => {
         if (!settled) {
-          settled = true;
-          reject(new Error(ev.reason || `Voice session closed (code ${ev.code})`));
+          finish(new Error(ev.reason || `Voice session closed (code ${ev.code})`));
         } else if (this.active) {
           this.active = false;
           this.opts.onState('idle', 'Ready');
