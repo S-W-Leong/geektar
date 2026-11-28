@@ -143,9 +143,12 @@ static uint8_t g_ui_inited = 0u;
 static uint8_t g_ui_cal = 0xFFu;
 static uint8_t g_ui_fret = 0xFFu;
 static int32_t g_ui_xmm = -99999;
+static int32_t g_ui_rail_xmm = -99999;
 static int32_t g_ui_alin_px = -99999;
 static uint8_t g_ui_mask = 0xFFu;
+static uint8_t g_ui_pill_mask = 0xFFu;
 static uint8_t g_ui_flash_mask = 0xFFu;
+static uint8_t g_ui_div_flash = 0xFFu;
 static int32_t g_ui_touch_x[AG_NUM_STRINGS];
 
 /* ---- Freestanding string / number formatting ------------------------- */
@@ -340,22 +343,16 @@ static NOINLINE void draw_string_strip(uint32_t idx, uint8_t pressed, uint8_t fl
     }
 }
 
-/* Draw the high-visibility bi-directional neck X-position rail (y=44..74) */
-static NOINLINE void draw_neck_rail(int32_t xmm, uint8_t calibrated) {
+/* Draw the high-visibility bi-directional neck X-position rail (y=44..74).
+ * Kept to 4-5 tiny QSPI rects (~1.5 ms) so k32_tick never holds call_mutex > 4 ms. */
+static NOINLINE void draw_neck_rail(int32_t xmm, uint8_t calibrated, uint8_t draw_border) {
     int32_t cx = RAIL_X0 + RAIL_W / 2;
-    uint16_t border = calibrated ? C_RAIL_BORDER : C_AMBER;
-
-    /* Clear inner track + border */
-    (void)k32_display_rect(RAIL_X0, RAIL_Y0, RAIL_W, RAIL_H, border);
-    (void)k32_display_rect(RAIL_X0 + 2, RAIL_Y0 + 2, RAIL_W - 4, RAIL_H - 4, C_RAIL_BG);
-
-    /* Fret grid ticks at +/-75, +/-150, +/-225 mm */
-    for (int32_t step = -3; step <= 3; step++) {
-        if (step == 0) continue;
-        int32_t tx = cx + (step * (RAIL_W / 2 - 12)) / 4;
-        (void)k32_display_rect(tx, RAIL_Y0 + 4, 2, RAIL_H - 8, 0x3186u);
+    if (draw_border) {
+        uint16_t border = calibrated ? C_RAIL_BORDER : C_AMBER;
+        (void)k32_display_rect(RAIL_X0, RAIL_Y0, RAIL_W, RAIL_H, border);
     }
-
+    /* Clear inner track */
+    (void)k32_display_rect(RAIL_X0 + 2, RAIL_Y0 + 2, RAIL_W - 4, RAIL_H - 4, C_RAIL_BG);
     /* Center 0 mm reference line */
     (void)k32_display_rect(cx - 1, RAIL_Y0 + 2, 3, RAIL_H - 4, C_WHITE);
 
@@ -364,23 +361,18 @@ static NOINLINE void draw_neck_rail(int32_t xmm, uint8_t calibrated) {
         return;
     }
 
-    /* Map signed xmm [-RAIL_RANGE_MM .. +RAIL_RANGE_MM] onto rail pixels */
     int32_t clamped = xmm;
     if (clamped < -RAIL_RANGE_MM) clamped = -RAIL_RANGE_MM;
     if (clamped >  RAIL_RANGE_MM) clamped =  RAIL_RANGE_MM;
     int32_t half_span = (RAIL_W / 2) - 14;
     int32_t cur_x = cx + (clamped * half_span) / RAIL_RANGE_MM;
 
-    /* Glowing trail from center zero line to cursor */
-    if (cur_x > cx) {
+    if (cur_x > cx + 2) {
         (void)k32_display_rect(cx + 2, RAIL_Y0 + 8, cur_x - cx - 2, RAIL_H - 16, C_CYAN_DIM);
-    } else if (cur_x < cx) {
+    } else if (cur_x < cx - 1) {
         (void)k32_display_rect(cur_x, RAIL_Y0 + 8, cx - cur_x - 1, RAIL_H - 16, C_CYAN_DIM);
     }
-
-    /* Bold moving cursor block (18x24 px) */
     (void)k32_display_rect(cur_x - 9, RAIL_Y0 + 3, 18, RAIL_H - 6, C_CYAN);
-    (void)k32_display_rect(cur_x - 3, RAIL_Y0 + 7,  6, RAIL_H - 14, C_WHITE);
 }
 
 /* Draw live center-zero gravity-subtracted a_lin_x meter (y=82..98) */
@@ -397,9 +389,11 @@ static NOINLINE void draw_alin_meter(int32_t px_offset) {
     }
 }
 
-/* Draw the 6 string indicator pills in bottom-right of HUD (x=254..468, y=80..100) */
-static NOINLINE void draw_string_pills(uint8_t mask) {
+/* Draw ONLY the changed string indicator pills (bottom-right of HUD, y=80..100) */
+static NOINLINE void draw_string_pills(uint8_t mask, uint8_t force) {
+    uint8_t diff = force ? AG_ALL_STRINGS_MASK : (uint8_t)((mask ^ g_ui_pill_mask) & AG_ALL_STRINGS_MASK);
     for (uint32_t i = 0u; i < AG_NUM_STRINGS; i++) {
+        if (!(diff & (1u << i))) continue;
         int32_t px = 256 + (int32_t)i * 36;
         uint8_t on = (mask & (1u << i)) ? 1u : 0u;
         uint16_t bg = on ? kStringHotColor[i] : 0x2104u;
@@ -408,50 +402,47 @@ static NOINLINE void draw_string_pills(uint8_t mask) {
         const char* sn = ag_string_name(i);
         (void)k32_display_text(px + 10, 86, sn, 2u, fg, bg);
     }
+    g_ui_pill_mask = mask;
 }
 
-static NOINLINE void draw_hud(uint8_t force) {
-    if (!g_disp_ok) return;
+/* Update HUD: when force=1 draw full HUD (boot); when force=0 draw AT MOST ONE
+ * dirty HUD widget per k32_tick so call_mutex is never held > ~3-4 ms! */
+static NOINLINE int draw_hud_step(uint8_t force) {
+    if (!g_disp_ok) return 0;
     int32_t xmm = (int32_t)(g_nt.x_filt_mm + (g_nt.x_filt_mm >= 0.0f ? 0.5f : -0.5f));
-    /* Map a_lin_x (+/-6 m/s^2) to pixel offset within half of AMETER_W */
     int32_t half_am = (AMETER_W / 2) - 4;
     float al = nt_clampf(g_nt.a_lin_x, -6.0f, 6.0f);
     int32_t alin_px = (int32_t)((al / 6.0f) * (float)half_am);
 
     int32_t dx_mm = xmm - g_ui_xmm;
     if (dx_mm < 0) dx_mm = -dx_mm;
+    int32_t dr_mm = xmm - g_ui_rail_xmm;
+    if (dr_mm < 0) dr_mm = -dr_mm;
     int32_t da_px = alin_px - g_ui_alin_px;
     if (da_px < 0) da_px = -da_px;
-
-    int cal_chg  = force || (g_ui_cal != g_nt.calibrated);
-    int fret_chg = force || (g_ui_fret != g_nt.fret);
-    int x_chg    = force || (dx_mm >= 5);
-    int mask_chg = force || (g_ui_mask != g_strings_mask);
-    int alin_chg = force || (da_px >= 6);
-
-    if (!cal_chg && !fret_chg && !x_chg && !mask_chg && !alin_chg) {
-        return;
-    }
 
     if (force) {
         (void)k32_display_rect(0, 0, g_disp_w, HUD_H - 2, C_BG_HUD);
         (void)k32_display_rect(0, HUD_H - 2, g_disp_w, 2, C_HUD_DIVIDER);
+        g_ui_div_flash = 0u;
     }
 
-    /* Top-left tappable status pill (x=8..162, y=6..36) */
-    if (cal_chg) {
+    /* 1. Top-left tappable status pill (2 QSPI calls) */
+    if (force || g_ui_cal != g_nt.calibrated) {
         uint16_t pbg = g_nt.calibrated ? C_GREEN_BG : C_AMBER_BG;
         uint16_t pfg = g_nt.calibrated ? C_GREEN : C_AMBER;
         (void)k32_display_rect(8, 6, 154, 30, pbg);
-        if (g_nt.calibrated) {
-            draw_big_str(44, 13, "LIVE OK", 3, pfg, pbg);
-        } else {
-            draw_big_str(38, 13, "WAIT REF", 3, pfg, pbg);
-        }
+        if (g_nt.calibrated) draw_big_str(44, 13, "LIVE OK", 3, pfg, pbg);
+        else                 draw_big_str(38, 13, "WAIT REF", 3, pfg, pbg);
+        g_ui_cal = g_nt.calibrated;
+        /* Invalidate fret & rail color on cal change */
+        g_ui_fret = 0xFFu;
+        g_ui_rail_xmm = -99999;
+        if (!force) return 1;
     }
 
-    /* Top-center GIANT 4x FRET display (x=176..312, y=8..32) */
-    if (fret_chg || cal_chg) {
+    /* 2. Top-center GIANT 4x FRET display (1 blit!) */
+    if (force || g_ui_fret != g_nt.fret) {
         char fstr[5];
         fstr[0] = 'F';
         fstr[1] = ' ';
@@ -460,10 +451,18 @@ static NOINLINE void draw_hud(uint8_t force) {
         fstr[4] = '\0';
         uint16_t fcol = g_nt.calibrated ? C_CYAN : C_AMBER;
         draw_big_str(182, 8, fstr, 4, fcol, C_BG_HUD);
+        g_ui_fret = g_nt.fret;
+        if (!force) return 1;
     }
 
-    /* Top-right bold 2x signed X mm readout (x=326..470, y=12..32) */
-    if (x_chg || cal_chg) {
+    /* 3. Bottom-right changed string pills (2 calls per changed bit) */
+    if (force || g_ui_pill_mask != g_strings_mask) {
+        draw_string_pills(g_strings_mask, force);
+        if (!force) return 1;
+    }
+
+    /* 4. Top-right bold 3x signed X mm readout (1 blit!) */
+    if (force || dx_mm >= 5) {
         char xstr[8];
         int32_t ax = xmm;
         xstr[0] = 'X';
@@ -477,28 +476,26 @@ static NOINLINE void draw_hud(uint8_t force) {
         xstr[6] = 'M';
         xstr[7] = '\0';
         draw_big_str(332, 11, xstr, 3, C_WHITE, C_BG_HUD);
-    }
-
-    /* Middle bi-directional X position rail */
-    if (x_chg || cal_chg) {
-        draw_neck_rail(xmm, g_nt.calibrated);
         g_ui_xmm = xmm;
+        if (!force) return 1;
     }
 
-    /* Bottom-left live a_lin_x motion meter */
-    if (alin_chg) {
+    /* 5. Middle bi-directional X position rail (4-5 tiny rects) */
+    if (force || g_ui_rail_xmm == -99999 || dr_mm >= 5) {
+        uint8_t border = (force || g_ui_rail_xmm == -99999) ? 1u : 0u;
+        draw_neck_rail(xmm, g_nt.calibrated, border);
+        g_ui_rail_xmm = xmm;
+        if (!force) return 1;
+    }
+
+    /* 6. Bottom-left live a_lin_x motion meter (3 tiny rects) */
+    if (force || da_px >= 6) {
         draw_alin_meter(alin_px);
         g_ui_alin_px = alin_px;
+        if (!force) return 1;
     }
 
-    /* Bottom-right 6 string pills */
-    if (mask_chg) {
-        draw_string_pills(g_strings_mask);
-    }
-
-    g_ui_cal = g_nt.calibrated;
-    g_ui_fret = g_nt.fret;
-    g_ui_mask = g_strings_mask;
+    return 0;
 }
 
 static NOINLINE void draw_full_screen(void) {
@@ -512,17 +509,20 @@ static NOINLINE void draw_full_screen(void) {
     for (uint32_t w = 1u; w < 5u; w++) {
         (void)k32_display_rect(kFretWireX[w], HUD_H, 2, g_disp_h - HUD_H, C_FRET_WIRE);
     }
-    draw_hud(1u);
+    (void)draw_hud_step(1u);
     for (uint32_t i = 0u; i < AG_NUM_STRINGS; i++) {
         uint8_t pressed = (g_strings_mask & (1u << i)) ? 1u : 0u;
         uint8_t flash = (g_flash_mask & (1u << i)) ? 1u : 0u;
         draw_string_strip(i, pressed, flash, g_touch_x[i]);
         g_ui_touch_x[i] = g_touch_x[i];
     }
+    g_ui_mask = g_strings_mask;
     g_ui_flash_mask = g_flash_mask;
     g_ui_inited = 1u;
 }
 
+/* Incremental display update: AT MOST ONE dirty strip or ONE dirty HUD widget
+ * per k32_tick so call_mutex is never held > ~3-4 ms! */
 static NOINLINE void update_display(int64_t now_ms) {
     if (!g_disp_ok) return;
     if (!g_ui_inited) {
@@ -532,36 +532,40 @@ static NOINLINE void update_display(int64_t now_ms) {
     }
 
     uint8_t active_flash = (now_ms < g_flash_until_ms) ? g_flash_mask : 0u;
-    uint8_t prev_mask = g_ui_mask;
-    uint8_t prev_flash = g_ui_flash_mask;
+    uint8_t div_flash = active_flash ? 1u : 0u;
 
-    /* Subtle HUD divider flash on any strum (1 tiny QSPI rect, zero full-screen stall) */
-    if ((active_flash != 0u) != (prev_flash != 0u)) {
-        (void)k32_display_rect(0, HUD_H - 3, g_disp_w, 3, active_flash ? C_GOLD : C_HUD_DIVIDER);
+    /* 1. Fast 1-rect gold divider flash on strum */
+    if (div_flash != g_ui_div_flash) {
+        (void)k32_display_rect(0, HUD_H - 3, g_disp_w, 3, div_flash ? C_GOLD : C_HUD_DIVIDER);
+        g_ui_div_flash = div_flash;
+        return;
     }
 
+    /* 2. At most ONE changed fretboard string strip per tick */
     for (uint32_t i = 0u; i < AG_NUM_STRINGS; i++) {
         uint8_t bit = (uint8_t)(1u << i);
         uint8_t now_p = (g_strings_mask & bit) ? 1u : 0u;
-        uint8_t old_p = (prev_mask & bit) ? 1u : 0u;
-        /* Only flash pressed strings on fretboard (open strums use the fast HUD gold bar) */
+        uint8_t old_p = (g_ui_mask & bit) ? 1u : 0u;
         uint8_t now_f = (now_p && (active_flash & bit)) ? 1u : 0u;
-        uint8_t old_f = (old_p && (prev_flash & bit)) ? 1u : 0u;
+        uint8_t old_f = (old_p && (g_ui_flash_mask & bit)) ? 1u : 0u;
         int32_t dx = g_touch_x[i] - g_ui_touch_x[i];
         if (dx < 0) dx = -dx;
         if (now_p != old_p || now_f != old_f || (now_p && dx >= 16)) {
             draw_string_strip(i, now_p, now_f, g_touch_x[i]);
             g_ui_touch_x[i] = g_touch_x[i];
+            if (now_p) g_ui_mask |= bit; else g_ui_mask &= (uint8_t)~bit;
+            if (now_f) g_ui_flash_mask |= bit; else g_ui_flash_mask &= (uint8_t)~bit;
+            return;
         }
     }
     g_ui_flash_mask = active_flash;
 
-    /* Update HUD immediately on calibration/fret/mask change, else throttle to ~12 Hz (80 ms)
-     * so QSPI DMA stays light and Core 0 never starves airguitar.strum or Core 1 camera. */
+    /* 3. At most ONE dirty HUD widget (urgent cal/fret/pills immediately, else ~12 Hz) */
     if (g_ui_cal != g_nt.calibrated || g_ui_fret != g_nt.fret ||
-        g_ui_mask != g_strings_mask || (now_ms - g_last_hud_draw_ms) >= 80) {
-        draw_hud(0u);
-        g_last_hud_draw_ms = now_ms;
+        g_ui_pill_mask != g_strings_mask || (now_ms - g_last_hud_draw_ms) >= 80) {
+        if (draw_hud_step(0u)) {
+            g_last_hud_draw_ms = now_ms;
+        }
     }
 }
 
