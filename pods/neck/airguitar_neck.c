@@ -302,16 +302,23 @@ static NOINLINE void draw_big_str(int32_t x, int32_t y, const char* s, int32_t s
 }
 
 /* ---- Display rendering (480x480 AMOLED, dirty-region updates) -------- */
+/* Inverted Y string order matching guitar tab / web fretboard UI:
+ * top lane 0 = string 5 (E4, high e, thin), bottom lane 5 = string 0 (E2, low E, thick). */
+static uint32_t string_lane(uint32_t idx) {
+    return (AG_NUM_STRINGS - 1u) - idx;
+}
+
 static int32_t string_y_center(uint32_t idx) {
-    return HUD_H + (LANE_H / 2) + (int32_t)idx * LANE_H;
+    return HUD_H + (LANE_H / 2) + (int32_t)string_lane(idx) * LANE_H;
 }
 
 static NOINLINE void draw_string_strip(uint32_t idx, uint8_t pressed, uint8_t flashing, int32_t tx) {
     if (!g_disp_ok || idx >= AG_NUM_STRINGS) return;
+    uint32_t lane = string_lane(idx);
     int32_t yc = string_y_center(idx);
     int32_t y0 = yc - STRING_STRIP_HALF_H;
     int32_t h  = STRING_STRIP_HALF_H * 2;
-    uint16_t bg = (idx & 1u) ? C_BOARD_ALT : C_BOARD_BG;
+    uint16_t bg = (lane & 1u) ? C_BOARD_ALT : C_BOARD_BG;
 
     (void)k32_display_rect(0, y0, g_disp_w, h, bg);
     (void)k32_display_rect(kFretWireX[0], y0, 4, h, C_NUT);
@@ -670,9 +677,10 @@ static NOINLINE void poll_touch(int64_t now_ms) {
                     continue;
                 }
                 if (py < HUD_H || py >= g_disp_h) continue;
-                int32_t s = (py - HUD_H) / LANE_H;
-                if (s < 0) s = 0;
-                if (s >= (int32_t)AG_NUM_STRINGS) s = (int32_t)AG_NUM_STRINGS - 1;
+                int32_t lane = (py - HUD_H) / LANE_H;
+                if (lane < 0) lane = 0;
+                if (lane >= (int32_t)AG_NUM_STRINGS) lane = (int32_t)AG_NUM_STRINGS - 1;
+                int32_t s = ((int32_t)AG_NUM_STRINGS - 1) - lane;
                 new_mask |= (uint8_t)(1u << s);
                 g_touch_x[s] = px;
             }
