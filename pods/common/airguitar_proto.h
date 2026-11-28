@@ -37,6 +37,8 @@ extern "C" {
 #define AG_TOPIC_KEYS_LEN     14u
 #define AG_TOPIC_DRUMS        "airguitar.drums"
 #define AG_TOPIC_DRUMS_LEN    15u
+#define AG_TOPIC_NECKEXT      "airguitar.neckext"
+#define AG_TOPIC_NECKEXT_LEN  17u
 
 /* ---- Jam-band instrument constants ----------------------------------- */
 #define AG_MIDI_MIN           24u
@@ -230,7 +232,16 @@ typedef struct {
     int32_t  x_mm;         /* Latched displacement in mm */
     int64_t  t_atom_ms;    /* Echoed t_atom_ms from airguitar.strum */
     int64_t  t_mosaico_ms; /* k32_time_ms() on ESP-Mosaico at latch time */
+    uint8_t  has_frets;    /* 1 if per-string frets[6] is present, 0 otherwise */
+    int8_t   frets[AG_NUM_STRINGS]; /* Optional per-string frets (-1 muted, 0 open, 1..20) */
 } ag_play_msg_t;
+
+/* Topic: airguitar.neckext (Mosaico #3 extended fretboard Frets 5..8 -> Mosaico #1) */
+typedef struct {
+    uint32_t seq;                   /* Monotonic neck-ext event seq */
+    int8_t   frets[AG_NUM_STRINGS]; /* 0 = untouched on ext, 1..AG_MAX_FRET = pressed fret */
+    int64_t  t_ext_ms;              /* k32_time_ms() on extended neck device */
+} ag_neckext_msg_t;
 
 /* ---- Internal freestanding text/JSON helpers ------------------------- */
 
@@ -344,6 +355,70 @@ static inline int ag_json_get_u32(const char* data, uint32_t len, const char* ke
     return 1;
 }
 
+/* Locate `"<key>":[f0,f1,f2,f3,f4,f5]` (6 signed ints clamped to -1..AG_MAX_FRET).
+ * Returns 1 if parsed cleanly, 0 otherwise. */
+static inline int ag_json_get_i8_array6(const char* data, uint32_t len, const char* key, int8_t out[AG_NUM_STRINGS]) {
+    if (!data || !key || !out) return 0;
+    uint32_t klen = 0u;
+    while (key[klen] != '\0') klen++;
+    if (klen == 0u || len < klen + 5u) return 0;
+
+    for (uint32_t i = 0u; i + klen + 2u < len; i++) {
+        if (data[i] != '"') continue;
+        uint32_t j = 0u;
+        while (j < klen && data[i + 1u + j] == key[j]) j++;
+        if (j != klen || data[i + 1u + klen] != '"') continue;
+
+        uint32_t p = i + 2u + klen;
+        while (p < len && (data[p] == ' ' || data[p] == '\t')) p++;
+        if (p >= len || data[p] != ':') continue;
+        p++;
+        while (p < len && (data[p] == ' ' || data[p] == '\t')) p++;
+        if (p >= len || data[p] != '[') continue;
+        p++;
+
+        int8_t tmp[AG_NUM_STRINGS];
+        for (uint32_t idx = 0u; idx < AG_NUM_STRINGS; idx++) {
+            while (p < len && (data[p] == ' ' || data[p] == '\t')) p++;
+            if (p >= len) return 0;
+            int neg = 0;
+            if (data[p] == '-') { neg = 1; p++; }
+            else if (data[p] == '+') { p++; }
+            if (p >= len || data[p] < '0' || data[p] > '9') return 0;
+            int32_t v = 0;
+            while (p < len && data[p] >= '0' && data[p] <= '9') {
+                v = v * 10 + (int32_t)(data[p] - '0');
+                p++;
+            }
+            if (neg) v = -v;
+            if (v < -1) v = -1;
+            if (v > (int32_t)AG_MAX_FRET) v = (int32_t)AG_MAX_FRET;
+            tmp[idx] = (int8_t)v;
+            while (p < len && (data[p] == ' ' || data[p] == '\t')) p++;
+            if (idx + 1u < AG_NUM_STRINGS) {
+                if (p >= len || data[p] != ',') return 0;
+                p++;
+            }
+        }
+        if (p >= len || data[p] != ']') return 0;
+        for (uint32_t idx = 0u; idx < AG_NUM_STRINGS; idx++) out[idx] = tmp[idx];
+        return 1;
+    }
+    return 0;
+}
+
+static inline void ag_w_frets6(ag_writer_t* w, const int8_t frets[AG_NUM_STRINGS]) {
+    ag_w_ch(w, '[');
+    for (uint32_t i = 0u; i < AG_NUM_STRINGS; i++) {
+        if (i > 0u) ag_w_ch(w, ',');
+        int32_t f = (int32_t)frets[i];
+        if (f < -1) f = -1;
+        if (f > (int32_t)AG_MAX_FRET) f = (int32_t)AG_MAX_FRET;
+        ag_w_i64(w, f);
+    }
+    ag_w_ch(w, ']');
+}
+
 /* ---- Encoders (return payload length in bytes, or 0 on error) -------- */
 
 /* {"v":1,"act":1,"seq":1,"t_atom":1234,"dur":42} */
@@ -390,7 +465,8 @@ static inline uint32_t ag_encode_state(char* buf, uint32_t cap, const ag_state_m
     return ag_w_finish(&w);
 }
 
-/* {"v":1,"seq":2,"cal":1,"fret":5,"mask":7,"x":150,"t_atom":2345,"t_mos":2358} */
+/* {"v":1,"seq":2,"cal":1,"fret":5,"mask":7,"x":150,"t_atom":2345,"t_mos":2358}
+ * Optional per-string frets: ,"f":[3,2,0,0,0,3] when m->has_frets != 0 */
 static inline uint32_t ag_encode_play(char* buf, uint32_t cap, const ag_play_msg_t* m) {
     ag_writer_t w;
     ag_w_init(&w, buf, cap);
@@ -402,6 +478,22 @@ static inline uint32_t ag_encode_play(char* buf, uint32_t cap, const ag_play_msg
     ag_w_str(&w, ",\"x\":");      ag_w_i64(&w, m->x_mm);
     ag_w_str(&w, ",\"t_atom\":"); ag_w_i64(&w, m->t_atom_ms);
     ag_w_str(&w, ",\"t_mos\":");  ag_w_i64(&w, m->t_mosaico_ms);
+    if (m->has_frets) {
+        ag_w_str(&w, ",\"f\":");
+        ag_w_frets6(&w, m->frets);
+    }
+    ag_w_ch(&w, '}');
+    return ag_w_finish(&w);
+}
+
+/* {"v":1,"inst":"neckext","seq":1,"f":[0,0,5,7,5,0],"t":12345} */
+static inline uint32_t ag_encode_neckext(char* buf, uint32_t cap, const ag_neckext_msg_t* m) {
+    ag_writer_t w;
+    ag_w_init(&w, buf, cap);
+    ag_w_str(&w, "{\"v\":"); ag_w_u64(&w, AG_PROTO_VERSION);
+    ag_w_str(&w, ",\"inst\":\"neckext\",\"seq\":"); ag_w_u64(&w, m->seq);
+    ag_w_str(&w, ",\"f\":"); ag_w_frets6(&w, m->frets);
+    ag_w_str(&w, ",\"t\":"); ag_w_i64(&w, m->t_ext_ms);
     ag_w_ch(&w, '}');
     return ag_w_finish(&w);
 }
@@ -475,6 +567,28 @@ static inline int ag_decode_play(const char* data, uint32_t len, ag_play_msg_t* 
     out->x_mm = (int32_t)x;
     out->t_atom_ms = t_atom;
     out->t_mosaico_ms = t_mos;
+    if (ag_json_get_i8_array6(data, len, "f", out->frets)) {
+        out->has_frets = 1u;
+    } else {
+        out->has_frets = 0u;
+        for (uint32_t i = 0u; i < AG_NUM_STRINGS; i++) out->frets[i] = 0;
+    }
+    return 1;
+}
+
+static inline int ag_decode_neckext(const char* data, uint32_t len, ag_neckext_msg_t* out) {
+    if (!data || !out) return 0;
+    uint32_t seq = 0u;
+    int64_t t_ext = 0;
+    int8_t frets[AG_NUM_STRINGS];
+    if (!ag_json_get_u32(data, len, "seq", &seq)) return 0;
+    if (!ag_json_get_i8_array6(data, len, "f", frets)) return 0;
+    if (!ag_json_get_i64(data, len, "t", &t_ext)) t_ext = 0;
+    out->seq = seq;
+    for (uint32_t i = 0u; i < AG_NUM_STRINGS; i++) {
+        out->frets[i] = frets[i] < 0 ? 0 : frets[i];
+    }
+    out->t_ext_ms = t_ext;
     return 1;
 }
 
