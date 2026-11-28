@@ -3,24 +3,28 @@
  * for the 3-node kube32 air guitar prototype.
  *
  * Hardware (AtomS3 Lite, kube32.io/board: atoms3-lite, no PSRAM):
- *   - Button on GPIO 41 (active-low, internal pull-up; override via BUTTON_PIN)
+ *   - Top/front button: GPIO 41 (active-low, internal pull-up; override via BUTTON_PIN)
+ *   - Side button: hardware RST/EN (reboots ESP32-S3 -> pod emits boot reset event)
  *   - WS2812C RGB LED on GPIO 35 via k32_led_set(0, 0xRRGGBB)
  *
- * State machine:
- *   1. Boot: state = waiting_ref (calibrated = 0), LED amber pulse.
- *   2. First short click (< 1500 ms): emits airguitar.control (act=calibrate),
+ * State machine (zero-latency strumming + fast unlock/reposition):
+ *   1. Boot (including side RST button press): state = waiting_ref (calibrated = 0),
+ *      LED amber pulse; emits airguitar.control (act=reset) after 300 ms so Mosaico
+ *      unlocks back to WAIT FOR REF for fresh positioning from scratch.
+ *   2. First short click (< 700 ms): emits airguitar.control (act=calibrate),
  *      transitions to ready (calibrated = 1), LED cyan flash -> steady green.
- *   3. Subsequent short clicks: emits airguitar.strum, LED white/gold flash -> green.
- *   4. Long press (>= 1500 ms): immediately emits airguitar.control (act=recalibrate),
- *      transitions/stays ready (calibrated = 1), LED magenta flash -> green,
- *      and ignores the subsequent release so no spurious strum fires.
+ *   3. Subsequent short clicks: immediately emits airguitar.strum on release (no
+ *      double-click delay), LED warm gold flash -> steady green.
+ *   4. Hold >= 700 ms (LONG_PRESS_MS): immediately emits airguitar.control (act=reset),
+ *      unlocks back to waiting_ref (calibrated = 0), LED magenta flash -> amber pulse,
+ *      and ignores the subsequent release so the next single click locks a fresh ref.
  *
  * HTTP API (for simulator E2E tests and live diagnostics):
  *   GET  / or /status              JSON state & counters
  *   POST /click[?dur=<ms>]         Simulate button click through state machine
  *   POST /calibrate[?recalibrate=1] Emit calibrate/recalibrate control event
  *   POST /strum[?dur=<ms>]         Emit strum event directly
- *   POST /long-press[?dur=<ms>]    Simulate >=1500 ms long press recalibration
+ *   POST /long-press[?dur=<ms>]    Simulate >=700 ms hold unlock/reset
  *   POST /reset                    Reset to waiting_ref and emit reset event
  */
 #include "runtime/k32_app_abi.h"
@@ -29,6 +33,9 @@
 #define NOINLINE __attribute__((noinline))
 
 #define DEFAULT_BUTTON_PIN   41u
+#define DEFAULT_RESET_HOLD_MS 700u
+#define BOOT_RESET_DELAY_MS  300u
+#define BOOT_RESET_RETRY_MS  1200u
 #define DEBOUNCE_MS          20u
 #define LED_FLASH_CAL_MS     220u
 #define LED_FLASH_STRUM_MS   140u
@@ -52,12 +59,17 @@ static char     resp_buf[320];
 
 /* Configuration */
 static uint32_t button_pin = DEFAULT_BUTTON_PIN;
-static uint32_t long_press_ms = AG_LONG_PRESS_MS;
+static uint32_t long_press_ms = DEFAULT_RESET_HOLD_MS;
 
 /* Hardware health */
 static int8_t   gpio_ready = 0;      /* 1 = configured & readable, -1 = failed */
 static int8_t   led_ready = 0;       /* 1 = ok, -1 = unavailable */
 static uint32_t last_led_rgb = 0xFFFFFFFFu;
+
+/* Boot reset (so AtomS3 Lite side RST button unlocks Mosaico automatically) */
+static uint8_t  boot_reset_pending = 0;
+static uint8_t  boot_reset_retries = 0;
+static int64_t  boot_reset_at_ms = 0;
 
 /* Debounce & press tracking */
 static uint8_t  gpio_sampled = 0;
@@ -196,7 +208,7 @@ static NOINLINE int32_t emit_control(uint32_t action, uint32_t press_ms, const c
 
     if (action == AG_CTRL_RESET) {
         calibrated = 0u;
-        trigger_flash(LED_WAIT_HI, LED_FLASH_CAL_MS, now_ms);
+        trigger_flash(LED_FLASH_RECAL, LED_FLASH_CAL_MS, now_ms);
     } else {
         calibrated = 1u;
         cal_count++;
@@ -255,10 +267,13 @@ static NOINLINE int32_t handle_short_click(uint32_t press_ms, const char* src, i
 
 K32_EXPORT("k32_init") int32_t k32_init(void) {
     button_pin = env_u32("BUTTON_PIN", DEFAULT_BUTTON_PIN);
-    long_press_ms = env_u32("LONG_PRESS_MS", AG_LONG_PRESS_MS);
+    long_press_ms = env_u32("LONG_PRESS_MS", DEFAULT_RESET_HOLD_MS);
     if (long_press_ms < 300u) long_press_ms = 300u;
 
     int64_t now_ms = k32_time_ms();
+    boot_reset_pending = 1u;
+    boot_reset_retries = 0u;
+    boot_reset_at_ms = now_ms + (int64_t)BOOT_RESET_DELAY_MS;
     int32_t gpio_rc = esp32_gpio_set_mode(button_pin, K32_GPIO_INPUT_PULLUP);
     gpio_ready = (gpio_rc >= 0) ? 1 : -1;
 
@@ -276,7 +291,7 @@ K32_EXPORT("k32_init") int32_t k32_init(void) {
     ag_w_str(&w, " ev=init state=waiting_ref pin="); ag_w_u64(&w, button_pin);
     ag_w_str(&w, " gpio_rc="); ag_w_i64(&w, gpio_rc);
     ag_w_str(&w, " led_rc="); ag_w_i64(&w, led_rc);
-    ag_w_str(&w, " long_press_ms="); ag_w_u64(&w, long_press_ms);
+    ag_w_str(&w, " reset_hold_ms="); ag_w_u64(&w, long_press_ms);
     log_finish(&w);
     return 0;
 }
@@ -284,6 +299,21 @@ K32_EXPORT("k32_init") int32_t k32_init(void) {
 K32_EXPORT("k32_tick") int32_t k32_tick(uint32_t uptime_ms) {
     (void)uptime_ms;
     int64_t now_ms = k32_time_ms();
+
+    /* Emit unlock/reset once shortly after boot (covers side hardware RST button) */
+    if (boot_reset_pending && now_ms >= boot_reset_at_ms) {
+        if (calibrated) {
+            boot_reset_pending = 0u;
+        } else {
+            int32_t rc = emit_control(AG_CTRL_RESET, 0u, "boot_reset", now_ms);
+            if (rc >= 0 || boot_reset_retries >= 1u) {
+                boot_reset_pending = 0u;
+            } else {
+                boot_reset_retries++;
+                boot_reset_at_ms = now_ms + (int64_t)BOOT_RESET_RETRY_MS;
+            }
+        }
+    }
 
     if (gpio_ready > 0) {
         int32_t level = esp32_gpio_read(button_pin);
@@ -351,12 +381,12 @@ K32_EXPORT("k32_tick") int32_t k32_tick(uint32_t uptime_ms) {
                 }
             }
 
-            /* Long-press detection while button is held */
+            /* Hold >= reset_hold_ms unlocks Mosaico back to WAIT FOR REF for fresh positioning */
             if (btn_pressed && btn_press_armed && !long_press_fired) {
                 int64_t held_ms = now_ms - btn_press_start_ms;
                 if (held_ms >= (int64_t)long_press_ms) {
                     long_press_fired = 1u;
-                    emit_control(AG_CTRL_RECALIBRATE, (uint32_t)held_ms, "gpio_long", now_ms);
+                    emit_control(AG_CTRL_RESET, (uint32_t)held_ms, "gpio_hold", now_ms);
                 }
             }
         }
@@ -434,8 +464,8 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
     } else if (is_post && mem_eq(path, plen, "/long-press")) {
         uint32_t dur = query_u32(query, qlen, "dur", long_press_ms);
         if (dur < long_press_ms) dur = long_press_ms;
-        action_rc = emit_control(AG_CTRL_RECALIBRATE, dur, "http_long", now_ms);
-        action = "recalibrate";
+        action_rc = emit_control(AG_CTRL_RESET, dur, "http_hold", now_ms);
+        action = "reset";
     } else if (is_post && mem_eq(path, plen, "/strum")) {
         uint32_t dur = query_u32(query, qlen, "dur", 40u);
         action_rc = emit_strum(dur, "http_strum", now_ms);

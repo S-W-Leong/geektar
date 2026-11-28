@@ -1,8 +1,8 @@
 # kube32 Air Guitar: 3-node distributed instrument cluster
 #
-#   1. airguitar-strum (AtomS3 Lite)   GPIO 41 button + GPIO 35 WS2812C LED
+#   1. airguitar-strum (AtomS3 Lite)   GPIO 41 front button + side RST + GPIO 35 WS2812C LED
 #                                      First click calibrates neck ref; subsequent clicks strum;
-#                                      long press (>= 1500 ms) recalibrates.
+#                                      hold (>= 700 ms) or side RST button unlocks back to WAIT FOR REF.
 #   2. airguitar-neck  (ESP-Mosaico)   480x480 AMOLED 6-string fretboard + 5-point touch +
 #                                      rotation-adjusted local-X IMU fret tracking.
 #   3. airguitar-synth (macOS node)    Karplus-Strong 6-string guitar synthesizer playing via
@@ -40,7 +40,7 @@ spec:
         - name: BUTTON_PIN
           value: "41"
         - name: LONG_PRESS_MS
-          value: "1500"
+          value: "700"
       resources:
         requests:
           memory: 4Ki

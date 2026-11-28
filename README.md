@@ -105,7 +105,9 @@ python3 scripts/airguitar_sse_bridge.py \
 2. **First click on AtomS3 Lite:** locks Mosaico reference (`fret = 0`, `x = 0 mm`). LED flashes cyan then turns steady **green**; Mac plays an A4→E5 confirmation chime.
 3. **Slide & Fret:** slide ESP-Mosaico along its **device-local X axis** (gravity-compensated at any tilt/rotation) to select frets `0..20`, and touch up to 5 of the 6 string lines on the 480×480 AMOLED.
 4. **Click AtomS3 Lite to strum:** LED flashes gold, Mosaico latches the current fret and pressed strings into `airguitar.play`, and the Mac plays the plucked 6-string chord through its speakers.
-5. **Re-calibrate anytime:** hold the AtomS3 Lite button for `>= 1500 ms` until the LED flashes **magenta**.
+5. **Unlock & reposition from scratch anytime:**
+   - **Fast front-button hold (`>= 700 ms`):** unlocks Mosaico back to `WAIT FOR REF` (LED flashes **magenta**, then pulses **amber**) without adding any double-click delay to normal strumming — move Mosaico to your new starting position and click once to re-lock!
+   - **Side hardware `RST` button on AtomS3 Lite:** hardware-reboots the ESP32-S3 (the side button is wired to `EN`/`RST`, not a GPIO), and `airguitar-strum` automatically emits an unlock `reset` event on boot so Mosaico returns to `WAIT FOR REF` automatically.
 
 ## Agora Voice Coach (MCP)
 
