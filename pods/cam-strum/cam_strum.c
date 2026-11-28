@@ -1021,6 +1021,86 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
     int is_get  = mem_eq(method, mlen, "GET");
     int is_post = mem_eq(method, mlen, "POST");
 
+    if (is_get && (mem_eq(path, plen, "/preview.y420") || mem_eq(path, plen, "/preview.raw"))) {
+        int64_t rotv = (int64_t)cfg_cam_rot;
+        (void)param_get_i64(0, 0u, query, qlen, "rot", &rotv);
+        if (rotv != 0 && rotv != 90 && rotv != 180 && rotv != 270) rotv = (int64_t)cfg_cam_rot;
+        uint32_t rot = (uint32_t)rotv;
+
+        int64_t wv = (rot == 90u || rot == 270u) ? 128 : 224;
+        int64_t hv = (rot == 90u || rot == 270u) ? 224 : 128;
+        (void)param_get_i64(0, 0u, query, qlen, "w", &wv);
+        (void)param_get_i64(0, 0u, query, qlen, "h", &hv);
+        if (wv < 16) wv = 16;
+        if (wv > 320) wv = 320;
+        if (hv < 16) hv = 16;
+        if (hv > 240) hv = 240;
+        uint32_t pw = ((uint32_t)wv) & ~1u;
+        uint32_t ph = ((uint32_t)hv) & ~1u;
+        while (pw * ph * 3u > CAM_JPEG_CAP || (12u + (pw * ph * 3u) / 2u) > 56000u) {
+            pw = (pw > 32u) ? ((pw - 16u) & ~1u) : 16u;
+            ph = (ph > 32u) ? ((ph - 16u) & ~1u) : 16u;
+        }
+
+        int32_t rc = k32_camera_capture_tensor((int8_t*)g_jpeg_buf, pw, ph, cam_rot_flags(rot));
+        if (rc <= 0) {
+            ag_writer_t w;
+            ag_w_init(&w, g_resp_buf, sizeof(g_resp_buf));
+            ag_w_str(&w, "{\"ok\":false,\"error\":\"camera_unavailable\",\"code\":");
+            ag_w_i64(&w, rc);
+            ag_w_ch(&w, '}');
+            k32_resp_begin(503, "application/json", 16u);
+            k32_resp_write(g_resp_buf, w.len);
+            k32_resp_end();
+            return 503;
+        }
+
+        k32_resp_begin(200, "application/octet-stream", 24u);
+        uint8_t hdr[12];
+        hdr[0] = 'K'; hdr[1] = '3'; hdr[2] = '2'; hdr[3] = 'Y';
+        hdr[4] = (uint8_t)(pw & 0xFFu); hdr[5] = (uint8_t)((pw >> 8) & 0xFFu);
+        hdr[6] = (uint8_t)(ph & 0xFFu); hdr[7] = (uint8_t)((ph >> 8) & 0xFFu);
+        hdr[8] = (uint8_t)(rot & 0xFFu); hdr[9] = (uint8_t)((rot >> 8) & 0xFFu);
+        hdr[10] = 1u; hdr[11] = 0u; /* fmt=1: YCbCr 4:2:0 u8 */
+        k32_resp_write(hdr, 12u);
+
+        const int8_t* src = (const int8_t*)g_jpeg_buf;
+        uint8_t* chunk = (uint8_t*)g_resp_buf;
+        uint32_t npix = pw * ph;
+        uint32_t pos = 0u;
+        while (pos < npix) {
+            uint32_t n = npix - pos;
+            if (n > sizeof(g_resp_buf)) n = sizeof(g_resp_buf);
+            for (uint32_t i = 0u; i < n; i++) {
+                chunk[i] = (uint8_t)((int32_t)src[(pos + i) * 3u] + 128);
+            }
+            k32_resp_write(chunk, n);
+            pos += n;
+        }
+
+        uint32_t cw = pw >> 1;
+        uint32_t ch = ph >> 1;
+        for (uint32_t plane = 1u; plane <= 2u; plane++) {
+            uint32_t out_n = 0u;
+            for (uint32_t y = 0u; y < ch; y++) {
+                uint32_t row_off = (y << 1) * pw;
+                for (uint32_t x = 0u; x < cw; x++) {
+                    uint32_t idx = (row_off + (x << 1)) * 3u + plane;
+                    chunk[out_n++] = (uint8_t)((int32_t)src[idx] + 128);
+                    if (out_n == sizeof(g_resp_buf)) {
+                        k32_resp_write(chunk, out_n);
+                        out_n = 0u;
+                    }
+                }
+            }
+            if (out_n > 0u) {
+                k32_resp_write(chunk, out_n);
+            }
+        }
+        k32_resp_end();
+        return 200;
+    }
+
     if (is_get && (mem_eq(path, plen, "/frame.jpg") || mem_eq(path, plen, "/snapshot.jpg"))) {
         int64_t qv = (int64_t)cfg_jpeg_q;
         (void)param_get_i64(0, 0u, query, qlen, "quality", &qv);

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import struct
 import sys
 import threading
 import time
@@ -242,6 +243,7 @@ class FocusTunerState:
         }
         self._stop = threading.Event()
         self._hdrs = {"X-Kube32-Pod": "default/airguitar-cam-strum"}
+        self._consec_failures = 0
 
     def reset_peak(self) -> None:
         with self.lock:
@@ -262,27 +264,66 @@ class FocusTunerState:
             pass
 
     def _fetch_status(self) -> dict | None:
-        try:
-            req = urllib.request.Request(f"{self.pod_url}/status", headers=self._hdrs)
-            with urllib.request.urlopen(req, timeout=3.0) as r:
-                return json.loads(r.read().decode("utf-8"))
-        except Exception:
-            return None
-
-    def _fetch_jpeg(self) -> tuple[bytes | None, str]:
-        for label, url, hdrs in (
-            ("pod /frame.jpg", f"{self.pod_url}/frame.jpg?quality={self.quality}", self._hdrs),
-            ("proxy /camera/snapshot", f"{self.proxy_url}?quality={self.quality}", {}),
-        ):
+        for attempt in range(2):
             try:
-                req = urllib.request.Request(url, headers=hdrs)
+                req = urllib.request.Request(f"{self.pod_url}/status", headers=self._hdrs)
+                with urllib.request.urlopen(req, timeout=3.0) as r:
+                    return json.loads(r.read().decode("utf-8"))
+            except Exception:
+                if attempt == 0:
+                    time.sleep(0.06)
+        return None
+
+    def _fetch_frame(self) -> tuple[np.ndarray | None, np.ndarray | None, int, int, str]:
+        """Return (bgr_img, native_gray_y, rot_deg, raw_bytes, source_label).
+
+        Prefers `GET /preview.y420` on the pod (zero hardware JPEG encoder, zero
+        internal DMA allocation -> 100% reliable even alongside Wi-Fi + 2 Wasm pods).
+        Falls back to `GET /frame.jpg` only if `/preview.y420` is unavailable.
+        """
+        preview_url = f"{self.pod_url}/preview.y420"
+        for attempt in range(3):
+            try:
+                req = urllib.request.Request(preview_url, headers=self._hdrs)
+                with urllib.request.urlopen(req, timeout=4.0) as r:
+                    data = r.read()
+                if len(data) >= 12 and data[:4] == b"K32Y":
+                    pw, ph, rot_deg, fmt = struct.unpack("<HHHH", data[4:12])
+                    y_len = pw * ph
+                    uv_len = (pw // 2) * (ph // 2)
+                    expected = 12 + y_len + 2 * uv_len
+                    if fmt == 1 and pw >= 16 and ph >= 16 and len(data) >= expected:
+                        buf = np.frombuffer(data, dtype=np.uint8)
+                        y_plane = buf[12 : 12 + y_len].reshape((ph, pw))
+                        cb_small = buf[12 + y_len : 12 + y_len + uv_len].reshape((ph // 2, pw // 2))
+                        cr_small = buf[12 + y_len + uv_len : expected].reshape((ph // 2, pw // 2))
+                        cb_full = cv2.resize(cb_small, (pw, ph), interpolation=cv2.INTER_LINEAR)
+                        cr_full = cv2.resize(cr_small, (pw, ph), interpolation=cv2.INTER_LINEAR)
+                        ycrcb = np.stack([y_plane, cr_full, cb_full], axis=-1)
+                        bgr = cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR)
+                        return bgr, y_plane, int(rot_deg), len(data), f"pod /preview.y420 ({pw}x{ph})"
+            except Exception:
+                pass
+            if attempt < 2 and self._stop.wait(0.08):
+                return None, None, 90, 0, ""
+
+        # Fallback: hardware JPEG snapshot if pod lacks /preview.y420
+        pod_frame_url = f"{self.pod_url}/frame.jpg?quality={self.quality}"
+        for attempt in range(2):
+            try:
+                req = urllib.request.Request(pod_frame_url, headers=self._hdrs)
                 with urllib.request.urlopen(req, timeout=4.0) as r:
                     data = r.read()
                 if len(data) > 512 and data[:2] == b"\xff\xd8":
-                    return data, label
+                    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+                    if img is not None:
+                        return img, None, -1, len(data), "pod /frame.jpg"
             except Exception:
-                continue
-        return None, ""
+                pass
+            if attempt == 0 and self._stop.wait(0.10):
+                return None, None, 90, 0, ""
+
+        return None, None, 90, 0, ""
 
     @staticmethod
     def _rotate_img(img: np.ndarray, rot_deg: int) -> np.ndarray:
@@ -296,38 +337,52 @@ class FocusTunerState:
 
     def poll_once(self) -> None:
         st = self._fetch_status()
-        jpg, src_label = self._fetch_jpeg()
-        if jpg is None:
+        bgr, native_y, frame_rot, raw_bytes, src_label = self._fetch_frame()
+        if bgr is None:
+            self._consec_failures += 1
             with self.lock:
-                self.metrics["ok"] = False
-                self.metrics["error"] = "camera busy (retrying)"
+                has_frame = int(self.metrics["frame_seq"]) > 0
+                if (not has_frame and self._consec_failures >= 2) or self._consec_failures >= 5:
+                    self.metrics["ok"] = False
+                    self.metrics["error"] = "camera busy (retrying)"
                 if st:
+                    yolo = st.get("yolo", {})
                     self.metrics["fps"] = float(st.get("fps", 0.0))
                     self.metrics["total_ms"] = int(st.get("total_ms", 0))
                     self.metrics["infer_ms"] = int(st.get("infer_ms", 0))
                     self.metrics["capture_ms"] = int(st.get("capture_ms", 0))
-                    self.metrics["conf"] = float(st.get("last_conf", 0.0))
+                    self.metrics["conf"] = float(yolo.get("conf", st.get("last_conf", 0.0)))
+                    self.metrics["cx"] = float(yolo.get("cx", self.metrics["cx"]))
+                    self.metrics["cy"] = float(yolo.get("cy", self.metrics["cy"]))
+                    self.metrics["vy"] = float(st.get("vy", self.metrics["vy"]))
                     self.metrics["strums"] = int(st.get("strums", 0))
                     self.metrics["rot"] = int(st.get("config", {}).get("rot", 90))
             return
 
-        img = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
-        if img is None:
-            return
+        self._consec_failures = 0
 
-        rot_deg = int(st.get("config", {}).get("rot", 90)) if st else 90
-        vis = self._rotate_img(img, rot_deg)
-        # Resize for crisp fast browser display (max width 640)
+        rot_deg = frame_rot if frame_rot >= 0 else (int(st.get("config", {}).get("rot", 90)) if st else 90)
+        vis = bgr if frame_rot >= 0 else self._rotate_img(bgr, rot_deg)
+
+        # Compute Laplacian optical sharpness on unscaled native luminance plane
+        sharp_gray = native_y if native_y is not None else cv2.cvtColor(vis, cv2.COLOR_BGR2GRAY)
+        sh, sw = sharp_gray.shape
+        lap_full = float(cv2.Laplacian(sharp_gray, cv2.CV_64F).var())
+        sy1c, sy2c, sx1c, sx2c = sh // 4, (3 * sh) // 4, sw // 4, (3 * sw) // 4
+        lap_center = float(cv2.Laplacian(sharp_gray[sy1c:sy2c, sx1c:sx2c], cv2.CV_64F).var())
+
+        # Resize for crisp browser display (target long side ~560px)
         h0, w0 = vis.shape[:2]
-        scale = min(1.0, 640.0 / max(w0, h0))
-        if scale < 1.0:
+        long_side = max(w0, h0)
+        if long_side < 540:
+            scale = 540.0 / float(long_side)
+            vis = cv2.resize(vis, (int(w0 * scale), int(h0 * scale)), interpolation=cv2.INTER_CUBIC)
+        elif long_side > 640:
+            scale = 640.0 / float(long_side)
             vis = cv2.resize(vis, (int(w0 * scale), int(h0 * scale)), interpolation=cv2.INTER_AREA)
 
-        gray = cv2.cvtColor(vis, cv2.COLOR_BGR2GRAY)
-        h, w = gray.shape
-        lap_full = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        h, w = vis.shape[:2]
         y1c, y2c, x1c, x2c = h // 4, (3 * h) // 4, w // 4, (3 * w) // 4
-        lap_center = float(cv2.Laplacian(gray[y1c:y2c, x1c:x2c], cv2.CV_64F).var())
 
         yolo = (st or {}).get("yolo", {})
         cx = float(yolo.get("cx", 0.0))
@@ -340,15 +395,19 @@ class FocusTunerState:
         cv2.rectangle(vis, (x1c, y1c), (x2c, y2c), (180, 200, 220), 1)
         cv2.putText(vis, "FOCUS ROI", (x1c + 6, y1c + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (180, 200, 220), 1)
 
-        # Draw Tiny-YOLO fist box & compute fist-box sharpness
+        # Draw Tiny-YOLO fist box & compute fist-box sharpness on native luminance
         lap_fist = 0.0
         if conf >= 0.25 and bw > 0.01 and bh > 0.01:
+            sfx1 = max(0, int((cx - bw * 0.5) * sw))
+            sfy1 = max(0, int((cy - bh * 0.5) * sh))
+            sfx2 = min(sw - 1, int((cx + bw * 0.5) * sw))
+            sfy2 = min(sh - 1, int((cy + bh * 0.5) * sh))
+            if sfx2 - sfx1 >= 6 and sfy2 - sfy1 >= 6:
+                lap_fist = float(cv2.Laplacian(sharp_gray[sfy1:sfy2, sfx1:sfx2], cv2.CV_64F).var())
             fx1 = max(0, int((cx - bw * 0.5) * w))
             fy1 = max(0, int((cy - bh * 0.5) * h))
             fx2 = min(w - 1, int((cx + bw * 0.5) * w))
             fy2 = min(h - 1, int((cy + bh * 0.5) * h))
-            if fx2 - fx1 >= 8 and fy2 - fy1 >= 8:
-                lap_fist = float(cv2.Laplacian(gray[fy1:fy2, fx1:fx2], cv2.CV_64F).var())
             col = (0, 255, 110) if conf >= 0.45 else (0, 190, 255)
             cv2.rectangle(vis, (fx1, fy1), (fx2, fy2), col, 2)
             cv2.circle(vis, (int(cx * w), int(cy * h)), 5, (0, 255, 255), -1)
@@ -371,12 +430,12 @@ class FocusTunerState:
             f"SHARP={lap_center:.1f}  CONF={conf:.2f}  {fps:.1f}FPS ({tot_ms}ms)  rot={rot_deg}",
             (8, 21),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.52,
+            0.48,
             (235, 245, 255),
             1,
         )
 
-        ok, enc = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+        ok, enc = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
         if not ok:
             return
 
@@ -403,7 +462,7 @@ class FocusTunerState:
                     "total_ms": tot_ms,
                     "strums": int((st or {}).get("strums", 0)),
                     "rot": rot_deg,
-                    "jpg_bytes": len(jpg),
+                    "jpg_bytes": raw_bytes,
                     "source": src_label,
                     "error": "",
                 }
@@ -491,6 +550,10 @@ def make_handler(state: FocusTunerState):
     return Handler
 
 
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Live ESP-Mosaico Focus & Fist Tuner web UI")
     ap.add_argument("--host", default="127.0.0.1")
@@ -500,7 +563,7 @@ def main() -> int:
         "--proxy-url",
         default="http://127.0.0.1:6443/api/v1/nodes/esp32-d1177a/proxy/camera/snapshot",
     )
-    ap.add_argument("--quality", type=int, default=35)
+    ap.add_argument("--quality", type=int, default=30)
     ap.add_argument("--fps", type=float, default=1.5, help="Gentle snapshot poll rate (default 1.5 FPS)")
     args = ap.parse_args()
 
@@ -508,7 +571,7 @@ def main() -> int:
     t = threading.Thread(target=state.run_loop, daemon=True)
     t.start()
 
-    srv = ThreadingHTTPServer((args.host, args.port), make_handler(state))
+    srv = ReusableThreadingHTTPServer((args.host, args.port), make_handler(state))
     print(f"[focus-tuner] serving http://{args.host}:{args.port} (polling {args.pod_url} at {args.fps:.1f} FPS)", flush=True)
     try:
         srv.serve_forever()
