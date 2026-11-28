@@ -11,7 +11,8 @@
  *
  * Event bus (airguitar_proto.h):
  *   Publishes:  airguitar.neckext  ({"v":1,"inst":"neckext","seq":..,"f":[..],"t":..})
- *   Subscribes: airguitar.play     (visual string flash only; zero QSPI in k32_event)
+ *   Subscribes: airguitar.play, airguitar.strum, airguitar.state
+ *               (visual string flash & held-string continuation; zero QSPI in k32_event)
  *
  * HTTP endpoints (port 7000; accepts /status or /neck-ext/status):
  *   GET  / or /status
@@ -95,13 +96,17 @@ static k32_touch_point_t g_last_pts[5];
 
 static uint32_t g_ext_seq = 0u;
 static uint32_t g_play_rx = 0u;
+static uint32_t g_strum_rx = 0u;
+static uint32_t g_state_rx = 0u;
 static int64_t g_last_emit_ms = 0;
-static int64_t g_flash_until_ms = 0;
-static uint8_t g_flash_mask = 0u;
+static int64_t g_flash_until_ms[AG_NUM_STRINGS];
+static uint8_t g_neck1_mask = 0u;
+static int64_t g_neck1_state_ms = 0;
 
 /* UI dirty tracking */
 static uint8_t g_ui_inited = 0u;
 static int8_t g_ui_frets[AG_NUM_STRINGS];
+static uint8_t g_ui_neck1_mask = 0u;
 static uint8_t g_ui_flash_mask = 0u;
 static uint8_t g_ui_div_flash = 0xFFu;
 static uint8_t g_ui_badge_on = 0xFFu;
@@ -262,7 +267,7 @@ static void draw_fret_wire_band(int32_t y0, int32_t h) {
     (void)k32_display_rect(476, y0, 4, h, C_FRET_WIRE);
 }
 
-static NOINLINE void draw_string_strip(uint32_t idx, int8_t fret, uint8_t flashing) {
+static NOINLINE void draw_string_strip(uint32_t idx, int8_t fret, uint8_t neck1_held, uint8_t flashing) {
     if (!g_disp_ok || idx >= AG_NUM_STRINGS) return;
     uint32_t lane = string_lane(idx);
     int32_t yc = string_y_center(idx);
@@ -282,11 +287,14 @@ static NOINLINE void draw_string_strip(uint32_t idx, int8_t fret, uint8_t flashi
     } else if (pressed) {
         col = kStringHotColor[idx];
         thick += 2;
+    } else if (neck1_held) {
+        col = kStringHotColor[idx];
+        thick += 1;
     }
     (void)k32_display_rect(24, yc - (thick / 2), g_disp_w - 28, thick, col);
 
     const char* sname = ag_string_name(idx);
-    uint16_t lfg = flashing ? C_GOLD : (pressed ? kStringHotColor[idx] : C_GRAY);
+    uint16_t lfg = flashing ? C_GOLD : ((pressed || neck1_held) ? kStringHotColor[idx] : C_GRAY);
     (void)k32_display_text(5, yc - 4, sname, 2u, lfg, bg);
 
     if (pressed && fret >= (int8_t)g_base_fret && fret < (int8_t)(g_base_fret + NUM_COLS)) {
@@ -347,7 +355,7 @@ static void draw_string_pills(uint8_t mask, uint8_t force) {
     g_ui_pill_mask = mask;
 }
 
-static NOINLINE int draw_hud_step(uint8_t force) {
+static NOINLINE int draw_hud_step(uint8_t force, uint8_t pill_mask) {
     if (!g_disp_ok) return 0;
     uint8_t badge_on = (g_active_mask != 0u) ? 1u : 0u;
     uint8_t mf = compute_max_fret();
@@ -392,9 +400,9 @@ static NOINLINE int draw_hud_step(uint8_t force) {
         if (!force) return 1;
     }
 
-    /* 3. Top-right 6 string indicator pills */
-    if (force || g_ui_pill_mask != g_active_mask) {
-        draw_string_pills(g_active_mask, force);
+    /* 3. Top-right 6 string indicator pills (ext + neck1 held + active flash) */
+    if (force || g_ui_pill_mask != pill_mask) {
+        draw_string_pills(pill_mask, force);
         if (!force) return 1;
     }
 
@@ -410,17 +418,18 @@ static NOINLINE void draw_full_screen(void) {
     }
     draw_fret_wire_band(HUD_H, g_disp_h - HUD_H);
     draw_inlay_dots();
-    (void)draw_hud_step(1u);
+    (void)draw_hud_step(1u, g_active_mask);
     for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
-        draw_string_strip(s, g_ext_frets[s], 0u);
+        draw_string_strip(s, g_ext_frets[s], 0u, 0u);
         g_ui_frets[s] = g_ext_frets[s];
     }
+    g_ui_neck1_mask = 0u;
     g_ui_flash_mask = 0u;
     g_ui_inited = 1u;
 }
 
-/* Incremental display update: AT MOST ONE dirty strip or ONE dirty HUD widget
- * per k32_tick so call_mutex is never held > ~3-4 ms! */
+/* Incremental display update: AT MOST TWO dirty strips or ONE dirty HUD widget
+ * per k32_tick so call_mutex stays crisp while full-neck strum flashes pop! */
 static NOINLINE void update_display(int64_t now_ms) {
     if (!g_disp_ok) return;
     if (!g_ui_inited) {
@@ -428,31 +437,40 @@ static NOINLINE void update_display(int64_t now_ms) {
         return;
     }
 
-    uint8_t active_flash = (now_ms < g_flash_until_ms) ? g_flash_mask : 0u;
+    uint8_t active_flash = 0u;
+    for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
+        if (now_ms < g_flash_until_ms[s]) active_flash |= (uint8_t)(1u << s);
+    }
+    uint8_t neck1_mask = (g_neck1_state_ms > 0 && (now_ms - g_neck1_state_ms) <= 3000) ? g_neck1_mask : 0u;
     uint8_t div_flash = active_flash ? 1u : 0u;
 
-    /* 1. Fast 1-rect gold divider flash on play */
+    /* 1. Fast 1-rect gold divider flash on strum/play */
     if (div_flash != g_ui_div_flash) {
         (void)k32_display_rect(0, HUD_H - 3, g_disp_w, 3, div_flash ? C_GOLD : C_HUD_DIVIDER);
         g_ui_div_flash = div_flash;
-        return;
     }
 
-    /* 2. At most ONE changed string strip per tick */
+    /* 2. Up to TWO changed string strips per tick (flashes EVERY plucked/strummed string!) */
+    uint32_t strips_drawn = 0u;
     for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
         uint8_t bit = (uint8_t)(1u << s);
-        uint8_t now_f = ((g_ext_frets[s] > 0) && (active_flash & bit)) ? 1u : 0u;
+        uint8_t now_f = (active_flash & bit) ? 1u : 0u;
         uint8_t old_f = (g_ui_flash_mask & bit) ? 1u : 0u;
-        if (g_ext_frets[s] != g_ui_frets[s] || now_f != old_f) {
-            draw_string_strip(s, g_ext_frets[s], now_f);
+        uint8_t now_n1 = (neck1_mask & bit) ? 1u : 0u;
+        uint8_t old_n1 = (g_ui_neck1_mask & bit) ? 1u : 0u;
+        if (g_ext_frets[s] != g_ui_frets[s] || now_f != old_f || now_n1 != old_n1) {
+            draw_string_strip(s, g_ext_frets[s], now_n1, now_f);
             g_ui_frets[s] = g_ext_frets[s];
             if (now_f) g_ui_flash_mask |= bit; else g_ui_flash_mask &= (uint8_t)~bit;
-            return;
+            if (now_n1) g_ui_neck1_mask |= bit; else g_ui_neck1_mask &= (uint8_t)~bit;
+            if (++strips_drawn >= 2u) return;
         }
     }
+    if (strips_drawn > 0u) return;
 
     /* 3. At most ONE dirty HUD widget */
-    (void)draw_hud_step(0u);
+    uint8_t pill_mask = (uint8_t)((g_active_mask | neck1_mask | active_flash) & AG_ALL_STRINGS_MASK);
+    (void)draw_hud_step(0u, pill_mask);
 }
 
 /* ---- Emit airguitar.neckext & logging -------------------------------- */
@@ -640,6 +658,9 @@ static NOINLINE void build_status_json(int64_t now_ms) {
     put(",\"sim\":"); put(g_sim_override ? "true" : "false");
     put(",\"seq\":"); put_u64(g_ext_seq);
     put(",\"play_rx\":"); put_u64(g_play_rx);
+    put(",\"strum_rx\":"); put_u64(g_strum_rx);
+    put(",\"state_rx\":"); put_u64(g_state_rx);
+    put(",\"neck1_mask\":"); put_u64(g_neck1_mask);
     put(",\"disp_ok\":"); put(g_disp_ok ? "true" : "false");
     put(",\"touch_ok\":"); put(g_touch_ok ? "true" : "false");
     put(",\"t_ext\":"); put_i64(now_ms);
@@ -662,6 +683,7 @@ K32_EXPORT("k32_init") int32_t k32_init(void) {
         g_ext_frets[s] = 0;
         g_sim_frets[s] = 0;
         g_ui_frets[s] = -1;
+        g_flash_until_ms[s] = 0;
     }
 
     int32_t fmt = 0;
@@ -692,17 +714,36 @@ K32_EXPORT("k32_init") int32_t k32_init(void) {
     return 0;
 }
 
+static inline void schedule_string_flash(uint8_t mask, int64_t now_ms) {
+    uint8_t bits = mask ? (uint8_t)(mask & AG_ALL_STRINGS_MASK) : AG_ALL_STRINGS_MASK;
+    int64_t until = now_ms + 180;
+    for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
+        if (bits & (1u << s)) g_flash_until_ms[s] = until;
+    }
+}
+
 K32_EXPORT("k32_event") int32_t k32_event(uint32_t topic_ptr, uint32_t topic_len, uint32_t ptr, uint32_t len) {
     const char* topic = (const char*)(uintptr_t)topic_ptr;
     const char* data = (const char*)(uintptr_t)ptr;
+    int64_t now_ms = k32_time_ms();
+
+    /* ZERO QSPI calls inside k32_event: defer all flashes/highlights to k32_tick! */
     if (ag_topic_eq(topic, topic_len, AG_TOPIC_PLAY)) {
         ag_play_msg_t play;
         if (!ag_decode_play(data, len, &play)) return 0;
-        int64_t now_ms = k32_time_ms();
         g_play_rx++;
-        /* Schedule flash for next k32_tick (ZERO QSPI calls inside k32_event!) */
-        g_flash_mask = play.strings_mask ? play.strings_mask : AG_ALL_STRINGS_MASK;
-        g_flash_until_ms = now_ms + 140;
+        schedule_string_flash(play.strings_mask, now_ms);
+    } else if (ag_topic_eq(topic, topic_len, AG_TOPIC_STRUM)) {
+        ag_strum_msg_t strum;
+        if (!ag_decode_strum(data, len, &strum)) return 0;
+        g_strum_rx++;
+        schedule_string_flash(strum.pluck_mask, now_ms);
+    } else if (ag_topic_eq(topic, topic_len, AG_TOPIC_STATE)) {
+        ag_state_msg_t st;
+        if (!ag_decode_state(data, len, &st)) return 0;
+        g_state_rx++;
+        g_neck1_mask = (uint8_t)(st.strings_mask & AG_ALL_STRINGS_MASK);
+        g_neck1_state_ms = now_ms;
     }
     return 0;
 }

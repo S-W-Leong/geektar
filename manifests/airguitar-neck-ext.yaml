@@ -8,7 +8,7 @@ metadata:
     role: neck-ext
   annotations:
     kube32.io/wasm-base64: "@airguitar-neck-ext.wasm"
-    kube32.io/event-topics: "airguitar.play"
+    kube32.io/event-topics: "airguitar.play,airguitar.strum,airguitar.state"
     kube32.io/wasm-stack: "8Ki"
     kube32.io/tick-interval: "50ms"
     kube32.io/core: "0"
