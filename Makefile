@@ -27,7 +27,7 @@ MANIFEST_OUT := build/airguitar.yaml
 JAM_MANIFEST_IN := manifests/jam-band.yaml
 JAM_MANIFEST_OUT := build/jam-band.yaml
 
-all: strum neck synth manifest cam-strum mosaico-strum jam-band
+all: strum neck neck-ext synth manifest cam-strum mosaico-strum jam-band
 
 check-kube32:
 	@test -f "$(KUBE32_ABS)/include/runtime/k32_app_abi.h" || { \
@@ -42,6 +42,13 @@ strum: check-kube32
 neck: check-kube32
 	@mkdir -p build
 	$(MAKE) -C pods/neck KUBE32_ROOT="$(KUBE32_ABS)" OUT="$(BUILD_ABS)/airguitar-neck.wasm"
+
+neck-ext: check-kube32
+	@if [ -f pods/neck-ext/Makefile ]; then \
+		mkdir -p build && \
+		$(MAKE) -C pods/neck-ext KUBE32_ROOT="$(KUBE32_ABS)" OUT="$(BUILD_ABS)/airguitar-neck-ext.wasm" && \
+		$(PYTHON) -c 'import base64,os,sys; src,dst,w=sys.argv[1:4]; s=open(src).read(); b=base64.b64encode(open(w,"rb").read()).decode("ascii"); s=s.replace("\"@airguitar-neck-ext.wasm\"","\""+b+"\""); open(dst,"w").write(s); print(f"inlined {w} ({os.path.getsize(w)} B -> {len(b)} b64) -> {dst}")' manifests/airguitar-neck-ext.yaml build/airguitar-neck-ext.yaml build/airguitar-neck-ext.wasm; \
+	fi
 
 synth: check-kube32
 	@mkdir -p build
@@ -90,6 +97,7 @@ jam-band: shaker keys drums jam-manifest
 clean:
 	$(MAKE) -C pods/strum clean OUT="$(BUILD_ABS)/airguitar-strum.wasm"
 	$(MAKE) -C pods/neck clean OUT="$(BUILD_ABS)/airguitar-neck.wasm"
+	@if [ -f pods/neck-ext/Makefile ]; then $(MAKE) -C pods/neck-ext clean OUT="$(BUILD_ABS)/airguitar-neck-ext.wasm"; fi
 	$(MAKE) -C pods/synth clean OUT="$(BUILD_ABS)/airguitar-synth.wasm"
 	@if [ -f pods/cam-strum/Makefile ]; then $(MAKE) -C pods/cam-strum clean OUT="$(BUILD_ABS)/airguitar-cam-strum.wasm"; fi
 	@if [ -f pods/mosaico-strum/Makefile ]; then $(MAKE) -C pods/mosaico-strum clean OUT="$(BUILD_ABS)/airguitar-mosaico-strum.wasm"; fi
@@ -98,4 +106,4 @@ clean:
 	@if [ -f pods/drums/Makefile ]; then $(MAKE) -C pods/drums clean OUT="$(BUILD_ABS)/geektar-drums.wasm"; fi
 	rm -rf build
 
-.PHONY: all check-kube32 strum neck synth cam-strum mosaico-strum shaker keys drums manifest jam-manifest jam-band clean
+.PHONY: all check-kube32 strum neck neck-ext synth cam-strum mosaico-strum shaker keys drums manifest jam-manifest jam-band clean

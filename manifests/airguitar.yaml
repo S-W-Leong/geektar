@@ -76,7 +76,7 @@ metadata:
     role: neck
   annotations:
     kube32.io/wasm-base64: "@airguitar-neck.wasm"
-    kube32.io/event-topics: "airguitar.control,airguitar.strum"
+    kube32.io/event-topics: "airguitar.control,airguitar.strum,airguitar.neckext"
     kube32.io/tick-interval: "50ms"
     kube32.io/wasm-stack: "8Ki"
     kube32.io/core: "0"
@@ -96,7 +96,6 @@ spec:
           memory: 64Ki
           hardware.kube32.io/tft-display: "1"
           hardware.kube32.io/touch: "1"
-          esp32.io/i2c-bus-0: "1"
         limits:
           memory: 64Ki
       securityContext:

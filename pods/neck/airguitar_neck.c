@@ -1,85 +1,65 @@
 /*
- * airguitar-neck: ESP-Mosaico (ESP32-S31) kube32 Wasm instrument pod.
+ * airguitar-neck: ESP-Mosaico #1 (ESP32-S31) 480x480 AMOLED 4-Fret Touch
+ * Guitar Fretboard pod (Frets 1-4 + Capo +0/+4/+8 + Mosaico #3 Frets 5-8 merge).
  *
- * Features:
- *   - 480x480 AMOLED guitar fretboard UI with 6 horizontal strings (E2..E4)
- *     aligned parallel to the device's local X axis, graduated string thickness,
- *     touch markers, strum flash animation, big scaled HUD readouts (FRET, X mm),
- *     live bi-directional X-position rail cursor, and real-time a_lin_x meter.
- *   - 5-point capacitive touch driver (k32_touch_read) mapping up to 5
- *     simultaneous touches to the 6-bit pressed string bitmask (bits 0..5),
- *     plus tap-to-zero on the top-left HUD pill.
- *   - Rotation-adjusted device-local X-axis neck tracking using onboard BMI270
- *     IMU over I2C0 (0x69) + translation-gated Mahony 6-DOF quaternion gravity
- *     subtraction + ZUPT + 1-Euro filter + 65%/35% Schmitt-trigger hysteresis
- *     + 40 ms lookback ring buffer.
- *   - Event bus (airguitar_proto.h):
- *       Subscribes: airguitar.control, airguitar.strum
- *       Publishes:  airguitar.state,   airguitar.play
- *   - HTTP inspection & simulator E2E endpoints (port 7000; accepts direct /status
- *     as well as Ingress-prefixed /neck/status and /airguitar/neck/status):
- *       GET  / or /status
- *       POST /calibrate   (?action=reset to uncalibrate)
- *       POST /sim         (?x_mm=..&fret=..&strings=..&cal=..&clear=1
- *                          or ?imu=1&ax=..&ay=..&az=..&gx=..&gy=..&gz=..&dt_ms=..&steps=..&align=1)
+ * Paired with Mosaico #3 (airguitar-neck-ext, Frets 5-8), forms a seamless
+ * 2-screen 8-fret (960x480) real-chord guitar fretboard with up to 10
+ * simultaneous fingers! Supports true multi-fret chords (G, C, D, Em, Am, F,
+ * power chords, solos) across both Mosaico screens, strummed by Mosaico #2
+ * (airguitar-mosaico-strum) or AtomS3 Lite.
  *
- * Capabilities / resources:
- *   - hardware.kube32.io/tft-display: "1"  (DISPLAY)
- *   - hardware.kube32.io/touch: "1"        (TOUCH)
- *   - hardware.kube32.io/ipc: "1"          (CHANNEL_IPC)
- *   - esp32.io/i2c-bus-0: "1"              (onboard BMI270 at 0x69 on I2C0)
+ * Geometry matches airguitar-neck-ext pixel-for-pixel (HUD_H=96, LANE_H=64,
+ * 6 strings e B G D A E top-to-bottom: bit 5 = E4 top -> bit 0 = E2 bottom).
+ *
+ * Event bus (airguitar_proto.h):
+ *   Subscribes: airguitar.control, airguitar.strum, airguitar.neckext
+ *   Publishes:  airguitar.state,   airguitar.play (with has_frets=1, f[0..5])
+ *
+ * HTTP endpoints (port 7000; accepts /status, /neck/status, /airguitar/neck/status):
+ *   GET  / or /status
+ *   POST /calibrate (?action=reset)
+ *   POST /sim       (?f=3,2,0,0,0,3&ext=0,0,5,7,5,0&capo=0|4|8&fret=N&strings=M&clear=1)
  */
 #include "k32_app_abi.h"
 #include "../common/airguitar_proto.h"
-#include "bmi270_wasm.h"
-#include "neck_tracker.h"
 
 #define NOINLINE __attribute__((noinline))
 
-/* ---- Display layout (480x480 AMOLED, RGB565) ------------------------- */
+/* ---- Display layout (480x480 AMOLED, RGB565, aligned with Mosaico #3) - */
 #define DISP_W_DEFAULT       480
 #define DISP_H_DEFAULT       480
-#define HUD_H                108
-#define LANE_H               62   /* 6 * 62 = 372 -> 108 + 372 = 480 */
-#define STRING_STRIP_HALF_H  15   /* 30 px dirty band per string */
-
-/* Live neck rail geometry (y=44..74, 30 px tall, centered at x=240) */
-#define RAIL_X0              12
-#define RAIL_W               456
-#define RAIL_Y0              44
-#define RAIL_H               30
-#define RAIL_RANGE_MM        300  /* full-scale +/-300 mm across rail (12 frets each way) */
-
-/* Live a_lin_x accelerometer bar geometry (y=82..98, centered at x=126) */
-#define AMETER_X0            12
-#define AMETER_W             228
-#define AMETER_Y0            82
-#define AMETER_H             16
+#define HUD_H                96
+#define FRET_BAR_Y0          44
+#define FRET_BAR_H           48
+#define LANE_H               64   /* 6 * 64 = 384 -> 96 + 384 = 480 */
+#define COL_W                120  /* 4 * 120 = 480 */
+#define NUM_COLS             4u
+#define STRING_STRIP_HALF_H  18   /* 36 px strip centered on string */
+#define EXT_ONLINE_MS        6000 /* Mosaico #3 sends 2s keepalive */
+#define EXT_STALE_CLEAR_MS   8000 /* Clear ext frets if Mosaico #3 goes silent */
 
 /* RGB565 palette */
 #define C_BG_HUD             0x10A2u  /* deep charcoal */
+#define C_FRET_BAR_BG        0x18E3u  /* dark slate */
 #define C_HUD_DIVIDER        0x39E7u  /* slate line */
-#define C_RAIL_BG            0x18E3u  /* dark gunmetal */
-#define C_RAIL_BORDER        0x4A69u
 #define C_BOARD_BG           0x20C2u  /* dark rosewood */
 #define C_BOARD_ALT          0x2903u  /* subtle lane tint */
-#define C_FRET_WIRE          0x4A69u  /* brushed nickel */
-#define C_NUT                0xDEFBu  /* ivory nut */
-#define C_INLAY              0x6B4Du  /* mother-of-pearl dot */
+#define C_FRET_WIRE          0x7BEFu  /* bright brushed nickel */
+#define C_NUT                0xFFDFu  /* ivory guitar nut (when capo == 0) */
+#define C_INLAY              0xBDF7u  /* mother-of-pearl inlay dot */
 #define C_WHITE              0xFFFFu
+#define C_BLACK              0x0000u
 #define C_GRAY               0x9CD3u
 #define C_DIM                0x5AEBu
-#define C_AMBER              0xFD20u  /* WAIT FOR REF */
+#define C_AMBER              0xFD20u
 #define C_AMBER_BG           0x6200u
-#define C_GREEN              0x07E8u  /* LIVE */
+#define C_GREEN              0x07E8u
 #define C_GREEN_BG           0x0320u
-#define C_CYAN               0x07FFu  /* active position cursor */
-#define C_CYAN_DIM           0x03EFu  /* position trail */
+#define C_CYAN               0x07FFu
+#define C_CYAN_BG            0x0249u
 #define C_GOLD               0xFFE0u  /* strum flash */
-#define C_MAGENTA            0xF81Fu  /* a_lin_x bar / touch marker */
-#define C_TOUCH_CORE         0xFFFFu
+#define C_PILL_OFF           0x2104u
 
-/* Unpressed string metallic shades (warm bronze wound -> bright steel plain) */
 static const uint16_t kStringIdleColor[AG_NUM_STRINGS] = {
     0xC4A5u,  /* E2 wound bronze */
     0xCCEAu,  /* A2 */
@@ -89,7 +69,6 @@ static const uint16_t kStringIdleColor[AG_NUM_STRINGS] = {
     0xDEFBu   /* E4 high steel */
 };
 
-/* Pressed string glow colors (distinct per string for easy visual feedback) */
 static const uint16_t kStringHotColor[AG_NUM_STRINGS] = {
     0xF9A6u,  /* E2 coral red */
     0xFCA0u,  /* A2 orange */
@@ -100,57 +79,56 @@ static const uint16_t kStringHotColor[AG_NUM_STRINGS] = {
 };
 
 static const int32_t kStringThickness[AG_NUM_STRINGS] = { 7, 6, 5, 4, 3, 2 };
-static const int32_t kFretWireX[5] = { 16, 128, 240, 352, 464 };
 
 /* ---- Pod buffers & state --------------------------------------------- */
 static uint8_t req_buf[1024];
 static char out_buf[1152];
 static uint32_t out_len;
 static char ev_buf[AG_MAX_PAYLOAD_BYTES + 16u];
-/* Scratch RGB565 buffer for single-call k32_display_blit of big HUD text (max 96x20 px) */
-static uint16_t g_blit_buf[96u * 20u];
-
-static bmi270_wasm_t g_imu;
-static neck_tracker_t g_nt;
+/* Scratch RGB565 buffer for single-call k32_display_blit of big HUD text */
+static uint16_t g_blit_buf[112u * 20u];
 
 static int32_t g_disp_w = DISP_W_DEFAULT;
 static int32_t g_disp_h = DISP_H_DEFAULT;
 static int32_t g_disp_ok = 0;
 static int32_t g_touch_ok = 0;
 
-/* Touch & string state */
-static uint8_t g_strings_mask = 0u;
-static uint8_t g_sim_touch_override = 0u;
-static uint8_t g_sim_strings_mask = 0u;
+/* Fretboard state (Mosaico #1 local Frets 1..4 + Mosaico #3 ext Frets 5..8 + Capo) */
+static uint8_t g_calibrated = 1u;
+static uint8_t g_capo_offset = 0u; /* 0, 4, or 8 */
+static int8_t g_local_frets[AG_NUM_STRINGS]; /* 0 or 1..4 (or sim override) */
+static int8_t g_ext_frets[AG_NUM_STRINGS];   /* 0 or 5..8 from airguitar.neckext */
+static int8_t g_final_frets[AG_NUM_STRINGS]; /* merged + capo */
+static int8_t g_sim_frets[AG_NUM_STRINGS];
+static uint8_t g_sim_override = 0u;
+static uint8_t g_sim_ext_override = 0u;
+static uint8_t g_pressed_mask = 0u; /* bits 0..5 where final_frets[s] > 0 */
+static uint8_t g_max_fret = 0u;     /* max(final_frets[0..5]) */
 static uint32_t g_touch_count = 0u;
-static int32_t g_touch_x[AG_NUM_STRINGS];  /* -1 if not touched on screen */
 static k32_touch_point_t g_last_pts[5];
-static uint8_t g_hud_tap_latched = 0u;     /* debounce for top-left HUD zero tap */
+static uint8_t g_capo_tap_latched = 0u;
 
-/* Telemetry, strum, and UI dirty tracking */
+/* Telemetry, ext link, and strum flash state */
 static uint32_t g_state_seq = 0u;
 static uint32_t g_play_count = 0u;
 static uint32_t g_ctrl_count = 0u;
+static uint32_t g_ext_rx_count = 0u;
 static uint32_t g_last_strum_seq = 0u;
-static int64_t g_last_tick_ms = 0;
 static int64_t g_last_state_emit_ms = 0;
-static int64_t g_last_hud_draw_ms = 0;
+static int64_t g_last_ext_rx_ms = -100000;
 static int64_t g_flash_until_ms = 0;
 static uint8_t g_flash_mask = 0u;
 static uint8_t g_pluck_flash_mask = 0u;
 
-/* Previous rendered UI values for dirty-region diffing */
+/* UI dirty tracking */
 static uint8_t g_ui_inited = 0u;
-static uint8_t g_ui_cal = 0xFFu;
-static uint8_t g_ui_fret = 0xFFu;
-static int32_t g_ui_xmm = -99999;
-static int32_t g_ui_rail_xmm = -99999;
-static int32_t g_ui_alin_px = -99999;
-static uint8_t g_ui_mask = 0xFFu;
-static uint8_t g_ui_pill_mask = 0xFFu;
-static uint8_t g_ui_flash_mask = 0xFFu;
+static uint8_t g_ui_capo = 0xFFu;
+static uint8_t g_ui_ext_on = 0xFFu;
+static uint8_t g_ui_max_fret = 0xFFu;
 static uint8_t g_ui_div_flash = 0xFFu;
-static int32_t g_ui_touch_x[AG_NUM_STRINGS];
+static int8_t g_ui_local_frets[AG_NUM_STRINGS];
+static int8_t g_ui_ext_frets[AG_NUM_STRINGS];
+static uint8_t g_ui_flash_mask = 0u;
 
 /* ---- Freestanding string / number formatting ------------------------- */
 static uint32_t slen(const char* s) {
@@ -193,83 +171,48 @@ static void put_hex2(uint32_t v) {
     put_ch(hex[v & 0x0Fu]);
 }
 
-/* Format float with 2 decimal places */
-static void put_f2(float v) {
-    int32_t scaled = (int32_t)(v * 100.0f + (v >= 0.0f ? 0.5f : -0.5f));
-    if (scaled < 0) {
-        put_ch('-');
-        scaled = -scaled;
+static void put_frets6(const int8_t f[AG_NUM_STRINGS]) {
+    put_ch('[');
+    for (uint32_t i = 0u; i < AG_NUM_STRINGS; i++) {
+        if (i > 0u) put_ch(',');
+        put_i64((int64_t)f[i]);
     }
-    put_u64((uint64_t)(scaled / 100));
-    put_ch('.');
-    int32_t frac = scaled % 100;
-    put_ch((char)('0' + (frac / 10)));
-    put_ch((char)('0' + (frac % 10)));
+    put_ch(']');
 }
 
 static void log_out(void) {
     if (out_len > 0u) k32_log(out_buf, out_len);
 }
 
-static int32_t env_int(const char* key, int32_t def) {
-    char b[16];
-    int32_t n = k32_env_get(key, slen(key), b, sizeof(b) - 1u);
-    if (n <= 0) return def;
-    int32_t i = 0, neg = 0, v = 0;
-    if (b[0] == '-') { neg = 1; i = 1; }
-    if (i >= n) return def;
-    int32_t base = 10;
-    if (!neg && n > 2 && b[0] == '0' && (b[1] == 'x' || b[1] == 'X')) {
-        base = 16;
-        i = 2;
-    }
-    for (; i < n; i++) {
-        char c = b[i];
-        int32_t d = -1;
-        if (c >= '0' && c <= '9') d = c - '0';
-        else if (base == 16 && c >= 'a' && c <= 'f') d = c - 'a' + 10;
-        else if (base == 16 && c >= 'A' && c <= 'F') d = c - 'A' + 10;
-        else return def;
-        v = v * base + d;
-    }
-    return neg ? -v : v;
-}
-
-/* ---- Compact 3x5 scaled block font for high-visibility AMOLED HUD ---- */
-/* Each glyph is 5 rows of 3 bits (MSB=left col, 0..7) -> crisp at 2x..4x! */
+/* ---- Compact 3x5 scaled block font (single-call k32_display_blit) ---- */
 static uint16_t big_glyph_bits(char c) {
     switch (c) {
-        case '0': return 0x7B6Fu; /* 111 101 101 101 111 */
-        case '1': return 0x2492u; /* 010 010 010 010 010 */
-        case '2': return 0x73E7u; /* 111 001 111 100 111 */
-        case '3': return 0x739Fu; /* 111 001 111 001 111 */
-        case '4': return 0x5BC9u; /* 101 101 111 001 001 */
-        case '5': return 0x79CFu; /* 111 100 111 001 111 */
-        case '6': return 0x79EFu; /* 111 100 111 101 111 */
-        case '7': return 0x7249u; /* 111 001 001 001 001 */
-        case '8': return 0x7BEFu; /* 111 101 111 101 111 */
-        case '9': return 0x7BCFu; /* 111 101 111 001 111 */
-        case '+': return 0x04E4u; /* 000 010 111 010 000 */
-        case '-': return 0x00E0u; /* 000 000 111 000 000 */
-        case 'F': return 0x79E4u; /* 111 100 111 100 100 */
-        case 'R': return 0x7BEAu; /* 111 101 111 110 101 */
-        case 'E': return 0x79E7u; /* 111 100 111 100 111 */
-        case 'T': return 0x7492u; /* 111 010 010 010 010 */
-        case 'X': return 0x5AA5u; /* 101 101 010 101 101 */
-        case 'L': return 0x4927u; /* 100 100 100 100 111 */
-        case 'I': return 0x7497u; /* 111 010 010 010 111 */
-        case 'V': return 0x5B6Au; /* 101 101 101 101 010 */
-        case 'W': return 0x5B7Fu; /* 101 101 101 111 111 */
-        case 'A': return 0x7BEAu; /* 111 101 111 101 101 */
+        case '0': return 0x7B6Fu;
+        case '1': return 0x2492u;
+        case '2': return 0x73E7u;
+        case '3': return 0x739Fu;
+        case '4': return 0x5BC9u;
+        case '5': return 0x79CFu;
+        case '6': return 0x79EFu;
+        case '7': return 0x7249u;
+        case '8': return 0x7BEFu;
+        case '9': return 0x7BCFu;
+        case '+': return 0x04E4u;
+        case '-': return 0x00E0u;
+        case 'N': return 0x7B6Du;
+        case 'E': return 0x79E7u;
+        case 'C': return 0x7927u;
+        case 'K': return 0x5AEAu;
+        case 'A': return 0x7BEAu;
+        case 'P': return 0x7BE4u;
         case 'O': return 0x7B6Fu;
-        case 'K': return 0x5AEAu; /* 101 101 110 101 101 */
-        case 'M': return 0x7F6Du; /* 111 111 101 101 101 */
+        case 'X': return 0x5AA5u;
+        case 'T': return 0x7492u;
+        case 'F': return 0x79E4u;
         default:  return 0x0000u;
     }
 }
 
-/* Render a 3x5 scaled string into g_blit_buf and flush in ONE k32_display_blit
- * call (replaces 35-65 separate blocking QSPI k32_display_rect calls!). */
 static NOINLINE void draw_big_str(int32_t x, int32_t y, const char* s, int32_t scale, uint16_t fg, uint16_t bg) {
     uint32_t n = slen(s);
     if (n == 0u || scale <= 0) return;
@@ -302,9 +245,42 @@ static NOINLINE void draw_big_str(int32_t x, int32_t y, const char* s, int32_t s
     (void)k32_display_blit(x, y, w, h, g_blit_buf);
 }
 
+/* ---- Real-guitar fret merge (Mosaico #1 + Mosaico #3 + Capo) --------- */
+static int recompute_final_frets(void) {
+    uint8_t new_mask = 0u;
+    uint8_t new_max = 0u;
+    int changed = 0;
+
+    for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
+        int8_t raw = g_local_frets[s];
+        if (g_ext_frets[s] > raw) raw = g_ext_frets[s];
+        int8_t fin = 0;
+        if (raw > 0) {
+            int32_t f = (int32_t)raw + (int32_t)g_capo_offset;
+            if (f > (int32_t)AG_MAX_FRET) f = (int32_t)AG_MAX_FRET;
+            fin = (int8_t)f;
+            new_mask |= (uint8_t)(1u << s);
+            if ((uint8_t)fin > new_max) new_max = (uint8_t)fin;
+        }
+        if (fin != g_final_frets[s]) {
+            g_final_frets[s] = fin;
+            changed = 1;
+        }
+    }
+    if (new_mask != g_pressed_mask) {
+        g_pressed_mask = new_mask;
+        changed = 1;
+    }
+    g_max_fret = new_max;
+    return changed;
+}
+
+static uint8_t is_ext_online(int64_t now_ms) {
+    if (g_sim_ext_override) return 1u;
+    return (now_ms - g_last_ext_rx_ms) <= EXT_ONLINE_MS ? 1u : 0u;
+}
+
 /* ---- Display rendering (480x480 AMOLED, dirty-region updates) -------- */
-/* Inverted Y string order matching guitar tab / web fretboard UI:
- * top lane 0 = string 5 (E4, high e, thin), bottom lane 5 = string 0 (E2, low E, thick). */
 static uint32_t string_lane(uint32_t idx) {
     return (AG_NUM_STRINGS - 1u) - idx;
 }
@@ -313,7 +289,66 @@ static int32_t string_y_center(uint32_t idx) {
     return HUD_H + (LANE_H / 2) + (int32_t)string_lane(idx) * LANE_H;
 }
 
-static NOINLINE void draw_string_strip(uint32_t idx, uint8_t pressed, uint8_t flashing, int32_t tx) {
+static void draw_fret_wire_band(int32_t y0, int32_t h) {
+    if (g_capo_offset == 0u) {
+        (void)k32_display_rect(0, y0, 6, h, C_NUT);
+    } else {
+        (void)k32_display_rect(0, y0, 4, h, C_FRET_WIRE);
+    }
+    (void)k32_display_rect(118, y0, 4, h, C_FRET_WIRE);
+    (void)k32_display_rect(238, y0, 4, h, C_FRET_WIRE);
+    (void)k32_display_rect(358, y0, 4, h, C_FRET_WIRE);
+    (void)k32_display_rect(476, y0, 4, h, C_FRET_WIRE);
+}
+
+static void draw_inlay_dots(void) {
+    /* First clear potential inlay dot slots between string strips */
+    int32_t cy_mid = HUD_H + 3 * LANE_H;
+    int32_t cy_hi  = HUD_H + 2 * LANE_H;
+    int32_t cy_lo  = HUD_H + 4 * LANE_H;
+    for (uint32_t c = 0u; c < NUM_COLS; c++) {
+        int32_t cx = (int32_t)c * COL_W + (COL_W / 2);
+        /* Restore lane boundary background (lane 2=BG, lane 3=ALT, lane 1=ALT, lane 4=BG) */
+        (void)k32_display_rect(cx - 8, cy_mid - 8, 16, 8, C_BOARD_BG);
+        (void)k32_display_rect(cx - 8, cy_mid,     16, 8, C_BOARD_ALT);
+        (void)k32_display_rect(cx - 8, cy_hi - 8,  16, 8, C_BOARD_ALT);
+        (void)k32_display_rect(cx - 8, cy_hi,      16, 8, C_BOARD_BG);
+        (void)k32_display_rect(cx - 8, cy_lo - 8,  16, 8, C_BOARD_ALT);
+        (void)k32_display_rect(cx - 8, cy_lo,      16, 8, C_BOARD_BG);
+
+        uint32_t f = 1u + c + (uint32_t)g_capo_offset;
+        if (f == 3u || f == 5u || f == 7u || f == 9u || f == 15u || f == 17u) {
+            (void)k32_display_rect(cx - 8, cy_mid - 8, 16, 16, C_INLAY);
+        } else if (f == 12u) {
+            (void)k32_display_rect(cx - 8, cy_hi - 8, 16, 16, C_INLAY);
+            (void)k32_display_rect(cx - 8, cy_lo - 8, 16, 16, C_INLAY);
+        }
+    }
+}
+
+static void draw_fret_header_bar(void) {
+    (void)k32_display_rect(0, FRET_BAR_Y0, g_disp_w, FRET_BAR_H, C_FRET_BAR_BG);
+    (void)k32_display_rect(119, FRET_BAR_Y0, 2, FRET_BAR_H, C_HUD_DIVIDER);
+    (void)k32_display_rect(239, FRET_BAR_Y0, 2, FRET_BAR_H, C_HUD_DIVIDER);
+    (void)k32_display_rect(359, FRET_BAR_Y0, 2, FRET_BAR_H, C_HUD_DIVIDER);
+    for (uint32_t c = 0u; c < NUM_COLS; c++) {
+        uint32_t f = 1u + c + (uint32_t)g_capo_offset;
+        char fstr[3];
+        int32_t cx = (int32_t)c * COL_W + (COL_W / 2);
+        if (f >= 10u) {
+            fstr[0] = (char)('0' + (f / 10u));
+            fstr[1] = (char)('0' + (f % 10u));
+            fstr[2] = '\0';
+            draw_big_str(cx - 14, FRET_BAR_Y0 + 14, fstr, 4, C_WHITE, C_FRET_BAR_BG);
+        } else {
+            fstr[0] = (char)('0' + f);
+            fstr[1] = '\0';
+            draw_big_str(cx - 6, FRET_BAR_Y0 + 14, fstr, 4, C_WHITE, C_FRET_BAR_BG);
+        }
+    }
+}
+
+static NOINLINE void draw_string_strip(uint32_t idx, int8_t local_f, int8_t ext_f, uint8_t flashing) {
     if (!g_disp_ok || idx >= AG_NUM_STRINGS) return;
     uint32_t lane = string_lane(idx);
     int32_t yc = string_y_center(idx);
@@ -321,14 +356,13 @@ static NOINLINE void draw_string_strip(uint32_t idx, uint8_t pressed, uint8_t fl
     int32_t h  = STRING_STRIP_HALF_H * 2;
     uint16_t bg = (lane & 1u) ? C_BOARD_ALT : C_BOARD_BG;
 
+    int8_t raw = local_f;
+    if (ext_f > raw) raw = ext_f;
+    uint8_t pressed = (raw > 0) ? 1u : 0u;
+    uint8_t ext_wins = (ext_f > local_f && ext_f > 0) ? 1u : 0u;
+
     (void)k32_display_rect(0, y0, g_disp_w, h, bg);
-    (void)k32_display_rect(kFretWireX[0], y0, 4, h, C_NUT);
-    for (uint32_t w = 1u; w < 5u; w++) {
-        (void)k32_display_rect(kFretWireX[w], y0, 2, h, C_FRET_WIRE);
-    }
-    if (idx == 2u || idx == 3u) {
-        (void)k32_display_rect(290, yc - 4, 8, 8, C_INLAY);
-    }
+    draw_fret_wire_band(y0, h);
 
     int32_t thick = kStringThickness[idx];
     uint16_t col = kStringIdleColor[idx];
@@ -339,196 +373,118 @@ static NOINLINE void draw_string_strip(uint32_t idx, uint8_t pressed, uint8_t fl
         col = kStringHotColor[idx];
         thick += 2;
     }
-    (void)k32_display_rect(24, yc - (thick / 2), g_disp_w - 24, thick, col);
+    (void)k32_display_rect(26, yc - (thick / 2), g_disp_w - 30, thick, col);
 
     const char* sname = ag_string_name(idx);
     uint16_t lfg = flashing ? C_GOLD : (pressed ? kStringHotColor[idx] : C_GRAY);
-    (void)k32_display_text(2, yc - 4, sname, 2u, lfg, bg);
+    (void)k32_display_text(7, yc - 4, sname, 2u, lfg, bg);
 
-    if (pressed && tx >= 26 && tx < g_disp_w - 12) {
-        (void)k32_display_rect(tx - 10, yc - 10, 20, 20, C_MAGENTA);
-        (void)k32_display_rect(tx - 5,  yc - 5,  10, 10, C_TOUCH_CORE);
+    /* Finger pad on Mosaico #1 column (Frets 1..4) */
+    if (local_f >= 1 && local_f <= 4) {
+        int32_t c = (int32_t)local_f - 1;
+        int32_t cx = c * COL_W + (COL_W / 2);
+        uint16_t pad = flashing ? C_GOLD : kStringHotColor[idx];
+        uint32_t actual_f = (uint32_t)local_f + (uint32_t)g_capo_offset;
+        if (actual_f > AG_MAX_FRET) actual_f = AG_MAX_FRET;
+        (void)k32_display_rect(cx - 20, yc - 14, 40, 28, pad);
+        char nbuf[5];
+        uint32_t nlen = ag_note_name(idx, actual_f, nbuf);
+        (void)k32_display_text(cx - (int32_t)(nlen * 3u), yc - 4, nbuf, nlen, C_BLACK, pad);
+    }
+
+    /* Right-edge badge when Mosaico #3 is fretting this string */
+    if (ext_wins) {
+        uint32_t actual_f = (uint32_t)ext_f + (uint32_t)g_capo_offset;
+        if (actual_f > AG_MAX_FRET) actual_f = AG_MAX_FRET;
+        uint16_t ebg = flashing ? C_GOLD : C_CYAN;
+        (void)k32_display_rect(434, yc - 11, 38, 22, ebg);
+        char nbuf[5];
+        uint32_t nlen = ag_note_name(idx, actual_f, nbuf);
+        (void)k32_display_text(453 - (int32_t)(nlen * 3u), yc - 4, nbuf, nlen, C_BLACK, ebg);
     }
 }
 
-/* Draw the high-visibility bi-directional neck X-position rail (y=44..74).
- * Kept to 4-5 tiny QSPI rects (~1.5 ms) so k32_tick never holds call_mutex > 4 ms. */
-static NOINLINE void draw_neck_rail(int32_t xmm, uint8_t calibrated, uint8_t draw_border) {
-    int32_t cx = RAIL_X0 + RAIL_W / 2;
-    if (draw_border) {
-        uint16_t border = calibrated ? C_RAIL_BORDER : C_AMBER;
-        (void)k32_display_rect(RAIL_X0, RAIL_Y0, RAIL_W, RAIL_H, border);
-    }
-    /* Clear inner track */
-    (void)k32_display_rect(RAIL_X0 + 2, RAIL_Y0 + 2, RAIL_W - 4, RAIL_H - 4, C_RAIL_BG);
-    /* Center 0 mm reference line */
-    (void)k32_display_rect(cx - 1, RAIL_Y0 + 2, 3, RAIL_H - 4, C_WHITE);
-
-    if (!calibrated) {
-        (void)k32_display_text(RAIL_X0 + 116, RAIL_Y0 + 11, "CLICK ATOM OR TAP TOP-LEFT TO ZERO", 34u, C_AMBER, C_RAIL_BG);
-        return;
-    }
-
-    int32_t clamped = xmm;
-    if (clamped < -RAIL_RANGE_MM) clamped = -RAIL_RANGE_MM;
-    if (clamped >  RAIL_RANGE_MM) clamped =  RAIL_RANGE_MM;
-    int32_t half_span = (RAIL_W / 2) - 14;
-    int32_t cur_x = cx + (clamped * half_span) / RAIL_RANGE_MM;
-
-    if (cur_x > cx + 2) {
-        (void)k32_display_rect(cx + 2, RAIL_Y0 + 8, cur_x - cx - 2, RAIL_H - 16, C_CYAN_DIM);
-    } else if (cur_x < cx - 1) {
-        (void)k32_display_rect(cur_x, RAIL_Y0 + 8, cx - cur_x - 1, RAIL_H - 16, C_CYAN_DIM);
-    }
-    (void)k32_display_rect(cur_x - 9, RAIL_Y0 + 3, 18, RAIL_H - 6, C_CYAN);
-}
-
-/* Draw live center-zero gravity-subtracted a_lin_x meter (y=82..98) */
-static NOINLINE void draw_alin_meter(int32_t px_offset) {
-    int32_t cx = AMETER_X0 + AMETER_W / 2;
-    (void)k32_display_rect(AMETER_X0, AMETER_Y0, AMETER_W, AMETER_H, C_RAIL_BG);
-    (void)k32_display_rect(cx - 1, AMETER_Y0 + 1, 2, AMETER_H - 2, C_GRAY);
-
-    if (px_offset > 1) {
-        (void)k32_display_rect(cx + 1, AMETER_Y0 + 3, px_offset, AMETER_H - 6, C_GREEN);
-    } else if (px_offset < -1) {
-        int32_t w = -px_offset;
-        (void)k32_display_rect(cx - 1 - w, AMETER_Y0 + 3, w, AMETER_H - 6, C_MAGENTA);
-    }
-}
-
-/* Draw ONLY the changed string indicator pills (bottom-right of HUD, y=80..100) */
-static NOINLINE void draw_string_pills(uint8_t mask, uint8_t force) {
-    uint8_t diff = force ? AG_ALL_STRINGS_MASK : (uint8_t)((mask ^ g_ui_pill_mask) & AG_ALL_STRINGS_MASK);
-    for (uint32_t i = 0u; i < AG_NUM_STRINGS; i++) {
-        if (!(diff & (1u << i))) continue;
-        int32_t px = 256 + (int32_t)i * 36;
-        uint8_t on = (mask & (1u << i)) ? 1u : 0u;
-        uint16_t bg = on ? kStringHotColor[i] : 0x2104u;
-        uint16_t fg = on ? 0x0000u : C_GRAY;
-        (void)k32_display_rect(px, 80, 32, 20, bg);
-        const char* sn = ag_string_name(i);
-        (void)k32_display_text(px + 10, 86, sn, 2u, fg, bg);
-    }
-    g_ui_pill_mask = mask;
-}
-
-/* Update HUD: when force=1 draw full HUD (boot); when force=0 draw AT MOST ONE
- * dirty HUD widget per k32_tick so call_mutex is never held > ~3-4 ms! */
-static NOINLINE int draw_hud_step(uint8_t force) {
+static NOINLINE int draw_hud_step(int64_t now_ms, uint8_t force) {
     if (!g_disp_ok) return 0;
-    int32_t xmm = (int32_t)(g_nt.x_filt_mm + (g_nt.x_filt_mm >= 0.0f ? 0.5f : -0.5f));
-    int32_t half_am = (AMETER_W / 2) - 4;
-    float al = nt_clampf(g_nt.a_lin_x, -6.0f, 6.0f);
-    int32_t alin_px = (int32_t)((al / 6.0f) * (float)half_am);
-
-    int32_t dx_mm = xmm - g_ui_xmm;
-    if (dx_mm < 0) dx_mm = -dx_mm;
-    int32_t dr_mm = xmm - g_ui_rail_xmm;
-    if (dr_mm < 0) dr_mm = -dr_mm;
-    int32_t da_px = alin_px - g_ui_alin_px;
-    if (da_px < 0) da_px = -da_px;
+    uint8_t ext_on = is_ext_online(now_ms);
 
     if (force) {
-        (void)k32_display_rect(0, 0, g_disp_w, HUD_H - 2, C_BG_HUD);
-        (void)k32_display_rect(0, HUD_H - 2, g_disp_w, 2, C_HUD_DIVIDER);
+        (void)k32_display_rect(0, 0, g_disp_w, FRET_BAR_Y0, C_BG_HUD);
+        (void)k32_display_rect(0, HUD_H - 3, g_disp_w, 3, C_HUD_DIVIDER);
         g_ui_div_flash = 0u;
     }
 
-    /* 1. Top-left tappable status pill (2 QSPI calls) */
-    if (force || g_ui_cal != g_nt.calibrated) {
-        uint16_t pbg = g_nt.calibrated ? C_GREEN_BG : C_AMBER_BG;
-        uint16_t pfg = g_nt.calibrated ? C_GREEN : C_AMBER;
-        (void)k32_display_rect(8, 6, 154, 30, pbg);
-        if (g_nt.calibrated) draw_big_str(44, 13, "LIVE OK", 3, pfg, pbg);
-        else                 draw_big_str(38, 13, "WAIT REF", 3, pfg, pbg);
-        g_ui_cal = g_nt.calibrated;
-        /* Invalidate fret & rail color on cal change */
-        g_ui_fret = 0xFFu;
-        g_ui_rail_xmm = -99999;
+    /* 1. Capo changed (or boot): redraw NECK badge, CAPO pill, fret numbers, inlay dots */
+    if (force || g_ui_capo != g_capo_offset) {
+        /* Top-left NECK range badge */
+        (void)k32_display_rect(6, 6, 154, 32, C_GREEN_BG);
+        if (g_capo_offset == 0u)      draw_big_str(36, 14, "NECK 1-4", 3, C_GREEN, C_GREEN_BG);
+        else if (g_capo_offset == 4u) draw_big_str(36, 14, "NECK 5-8", 3, C_GREEN, C_GREEN_BG);
+        else                          draw_big_str(42, 14, "NECK 9+",  3, C_GREEN, C_GREEN_BG);
+
+        /* Center tappable CAPO pill (x=166..314, y=6..38) */
+        uint16_t cbg = (g_capo_offset > 0u) ? C_AMBER_BG : C_CYAN_BG;
+        uint16_t cfg = (g_capo_offset > 0u) ? C_AMBER : C_CYAN;
+        (void)k32_display_rect(166, 6, 148, 32, cbg);
+        char cstr[8];
+        cstr[0] = 'C'; cstr[1] = 'A'; cstr[2] = 'P'; cstr[3] = 'O';
+        cstr[4] = ' '; cstr[5] = '+';
+        cstr[6] = (char)('0' + (g_capo_offset % 10u));
+        cstr[7] = '\0';
+        draw_big_str(199, 14, cstr, 3, cfg, cbg);
+
+        draw_fret_header_bar();
+        if (!force) {
+            draw_inlay_dots();
+            /* Invalidate string strips so nut & note labels refresh */
+            for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) g_ui_local_frets[s] = -1;
+        }
+        g_ui_capo = g_capo_offset;
         if (!force) return 1;
     }
 
-    /* 2. Top-center GIANT 4x FRET display (1 blit!) */
-    if (force || g_ui_fret != g_nt.fret) {
-        char fstr[5];
+    /* 2. Top-right EXT status badge (Mosaico #3 connected indicator) */
+    if (force || g_ui_ext_on != ext_on) {
+        uint16_t ebg = ext_on ? C_GREEN_BG : C_PILL_OFF;
+        uint16_t efg = ext_on ? C_GREEN : C_DIM;
+        (void)k32_display_rect(320, 6, 86, 32, ebg);
+        draw_big_str(340, 17, ext_on ? "EXT ON" : "EXT --", 2, efg, ebg);
+        g_ui_ext_on = ext_on;
+        if (!force) return 1;
+    }
+
+    /* 3. Far-right active max fret readout (F00..F16) */
+    if (force || g_ui_max_fret != g_max_fret) {
+        (void)k32_display_rect(412, 6, 62, 32, C_BG_HUD);
+        char fstr[4];
         fstr[0] = 'F';
-        fstr[1] = ' ';
-        fstr[2] = (char)('0' + (g_nt.fret / 10u));
-        fstr[3] = (char)('0' + (g_nt.fret % 10u));
-        fstr[4] = '\0';
-        uint16_t fcol = g_nt.calibrated ? C_CYAN : C_AMBER;
-        draw_big_str(182, 8, fstr, 4, fcol, C_BG_HUD);
-        g_ui_fret = g_nt.fret;
-        if (!force) return 1;
-    }
-
-    /* 3. Bottom-right changed string pills (2 calls per changed bit) */
-    if (force || g_ui_pill_mask != g_strings_mask) {
-        draw_string_pills(g_strings_mask, force);
-        if (!force) return 1;
-    }
-
-    /* 4. Top-right bold 3x signed X mm readout (1 blit!) */
-    if (force || dx_mm >= 5) {
-        char xstr[8];
-        int32_t ax = xmm;
-        xstr[0] = 'X';
-        if (ax < 0) { xstr[1] = '-'; ax = -ax; }
-        else xstr[1] = '+';
-        if (ax > 999) ax = 999;
-        xstr[2] = (char)('0' + ((ax / 100) % 10));
-        xstr[3] = (char)('0' + ((ax / 10) % 10));
-        xstr[4] = (char)('0' + (ax % 10));
-        xstr[5] = 'M';
-        xstr[6] = 'M';
-        xstr[7] = '\0';
-        draw_big_str(332, 11, xstr, 3, C_WHITE, C_BG_HUD);
-        g_ui_xmm = xmm;
-        if (!force) return 1;
-    }
-
-    /* 5. Middle bi-directional X position rail (4-5 tiny rects) */
-    if (force || g_ui_rail_xmm == -99999 || dr_mm >= 5) {
-        uint8_t border = (force || g_ui_rail_xmm == -99999) ? 1u : 0u;
-        draw_neck_rail(xmm, g_nt.calibrated, border);
-        g_ui_rail_xmm = xmm;
-        if (!force) return 1;
-    }
-
-    /* 6. Bottom-left live a_lin_x motion meter (3 tiny rects) */
-    if (force || da_px >= 6) {
-        draw_alin_meter(alin_px);
-        g_ui_alin_px = alin_px;
+        fstr[1] = (char)('0' + (g_max_fret / 10u));
+        fstr[2] = (char)('0' + (g_max_fret % 10u));
+        fstr[3] = '\0';
+        draw_big_str(426, 14, fstr, 3, g_max_fret ? C_GOLD : C_GRAY, C_BG_HUD);
+        g_ui_max_fret = g_max_fret;
         if (!force) return 1;
     }
 
     return 0;
 }
 
-static NOINLINE void draw_full_screen(void) {
+static NOINLINE void draw_full_screen(int64_t now_ms) {
     if (!g_disp_ok) return;
-    for (uint32_t i = 0u; i < AG_NUM_STRINGS; i++) {
-        int32_t ly0 = HUD_H + (int32_t)i * LANE_H;
-        uint16_t bg = (i & 1u) ? C_BOARD_ALT : C_BOARD_BG;
+    for (uint32_t lane = 0u; lane < AG_NUM_STRINGS; lane++) {
+        int32_t ly0 = HUD_H + (int32_t)lane * LANE_H;
+        uint16_t bg = (lane & 1u) ? C_BOARD_ALT : C_BOARD_BG;
         (void)k32_display_rect(0, ly0, g_disp_w, LANE_H, bg);
     }
-    (void)k32_display_rect(kFretWireX[0], HUD_H, 4, g_disp_h - HUD_H, C_NUT);
-    for (uint32_t w = 1u; w < 5u; w++) {
-        (void)k32_display_rect(kFretWireX[w], HUD_H, 2, g_disp_h - HUD_H, C_FRET_WIRE);
+    draw_fret_wire_band(HUD_H, g_disp_h - HUD_H);
+    draw_inlay_dots();
+    (void)draw_hud_step(now_ms, 1u);
+    for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
+        draw_string_strip(s, g_local_frets[s], g_ext_frets[s], 0u);
+        g_ui_local_frets[s] = g_local_frets[s];
+        g_ui_ext_frets[s] = g_ext_frets[s];
     }
-    (void)draw_hud_step(1u);
-    uint8_t drawn_flash = 0u;
-    for (uint32_t i = 0u; i < AG_NUM_STRINGS; i++) {
-        uint8_t bit = (uint8_t)(1u << i);
-        uint8_t pressed = (g_strings_mask & bit) ? 1u : 0u;
-        uint8_t flash = ((pressed && (g_flash_mask & bit)) || (g_pluck_flash_mask & bit)) ? 1u : 0u;
-        draw_string_strip(i, pressed, flash, g_touch_x[i]);
-        g_ui_touch_x[i] = g_touch_x[i];
-        if (flash) drawn_flash |= bit;
-    }
-    g_ui_mask = g_strings_mask;
-    g_ui_flash_mask = drawn_flash;
+    g_ui_flash_mask = 0u;
     g_ui_inited = 1u;
 }
 
@@ -537,14 +493,13 @@ static NOINLINE void draw_full_screen(void) {
 static NOINLINE void update_display(int64_t now_ms) {
     if (!g_disp_ok) return;
     if (!g_ui_inited) {
-        draw_full_screen();
-        g_last_hud_draw_ms = now_ms;
+        draw_full_screen(now_ms);
         return;
     }
 
     uint8_t active_flash = (now_ms < g_flash_until_ms) ? g_flash_mask : 0u;
-    uint8_t active_pluck_flash = (now_ms < g_flash_until_ms) ? g_pluck_flash_mask : 0u;
-    uint8_t div_flash = (active_flash || active_pluck_flash) ? 1u : 0u;
+    uint8_t active_pluck = (now_ms < g_flash_until_ms) ? g_pluck_flash_mask : 0u;
+    uint8_t div_flash = (active_flash || active_pluck) ? 1u : 0u;
 
     /* 1. Fast 1-rect gold divider flash on strum */
     if (div_flash != g_ui_div_flash) {
@@ -554,40 +509,34 @@ static NOINLINE void update_display(int64_t now_ms) {
     }
 
     /* 2. At most ONE changed fretboard string strip per tick */
-    for (uint32_t i = 0u; i < AG_NUM_STRINGS; i++) {
-        uint8_t bit = (uint8_t)(1u << i);
-        uint8_t now_p = (g_strings_mask & bit) ? 1u : 0u;
-        uint8_t old_p = (g_ui_mask & bit) ? 1u : 0u;
-        uint8_t now_f = ((now_p && (active_flash & bit)) || (active_pluck_flash & bit)) ? 1u : 0u;
+    for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
+        uint8_t bit = (uint8_t)(1u << s);
+        uint8_t held = (g_final_frets[s] > 0) ? 1u : 0u;
+        uint8_t now_f = ((held && (active_flash & bit)) || (active_pluck & bit)) ? 1u : 0u;
         uint8_t old_f = (g_ui_flash_mask & bit) ? 1u : 0u;
-        int32_t dx = g_touch_x[i] - g_ui_touch_x[i];
-        if (dx < 0) dx = -dx;
-        if (now_p != old_p || now_f != old_f || (now_p && dx >= 16)) {
-            draw_string_strip(i, now_p, now_f, g_touch_x[i]);
-            g_ui_touch_x[i] = g_touch_x[i];
-            if (now_p) g_ui_mask |= bit; else g_ui_mask &= (uint8_t)~bit;
+        if (g_local_frets[s] != g_ui_local_frets[s] ||
+            g_ext_frets[s] != g_ui_ext_frets[s] ||
+            now_f != old_f) {
+            draw_string_strip(s, g_local_frets[s], g_ext_frets[s], now_f);
+            g_ui_local_frets[s] = g_local_frets[s];
+            g_ui_ext_frets[s] = g_ext_frets[s];
             if (now_f) g_ui_flash_mask |= bit; else g_ui_flash_mask &= (uint8_t)~bit;
             return;
         }
     }
 
-    /* 3. At most ONE dirty HUD widget (urgent cal/fret/pills immediately, else ~12 Hz) */
-    if (g_ui_cal != g_nt.calibrated || g_ui_fret != g_nt.fret ||
-        g_ui_pill_mask != g_strings_mask || (now_ms - g_last_hud_draw_ms) >= 80) {
-        if (draw_hud_step(0u)) {
-            g_last_hud_draw_ms = now_ms;
-        }
-    }
+    /* 3. At most ONE dirty HUD widget */
+    (void)draw_hud_step(now_ms, 0u);
 }
 
-/* ---- Event emission & structured logging ----------------------------- */
+/* ---- Event emission & logging ---------------------------------------- */
 static NOINLINE int32_t emit_state(int64_t now_ms) {
     ag_state_msg_t m;
     m.seq = ++g_state_seq;
-    m.calibrated = g_nt.calibrated;
-    m.fret = g_nt.fret;
-    m.strings_mask = g_strings_mask;
-    m.x_mm = (int32_t)(g_nt.x_filt_mm + (g_nt.x_filt_mm >= 0.0f ? 0.5f : -0.5f));
+    m.calibrated = g_calibrated;
+    m.fret = g_max_fret;
+    m.strings_mask = g_pressed_mask;
+    m.x_mm = (int32_t)g_capo_offset * 25;
     m.t_mosaico_ms = now_ms;
 
     uint32_t n = ag_encode_state(ev_buf, sizeof(ev_buf), &m);
@@ -596,135 +545,103 @@ static NOINLINE int32_t emit_state(int64_t now_ms) {
     return k32_event_emit(AG_TOPIC_STATE, AG_TOPIC_STATE_LEN, ev_buf, n);
 }
 
-static NOINLINE void log_calibration(int64_t now_ms, uint32_t seq, int64_t t_atom_ms, const char* act_name) {
+static NOINLINE void log_frets_change(int64_t now_ms, const char* src) {
     out_len = 0u;
-    put("airguitar-neck: calibrate t_mos="); put_i64(now_ms);
-    put(" t_atom="); put_i64(t_atom_ms);
-    put(" seq="); put_u64(seq);
-    put(" action="); put(act_name);
-    put(" cal="); put_u64(g_nt.calibrated);
-    put(" g_ref="); put_f2(g_nt.g_ref);
-    put(" g_body=("); put_f2(g_nt.cal_gx); put(","); put_f2(g_nt.cal_gy); put(","); put_f2(g_nt.cal_gz); put(")");
-    put(" g_bias=("); put_f2(g_nt.bgx); put(","); put_f2(g_nt.bgy); put(","); put_f2(g_nt.bgz); put(")");
+    put("airguitar-neck: "); put(src);
+    put(" t_mos="); put_i64(now_ms);
+    put(" capo="); put_u64(g_capo_offset);
+    put(" f="); put_frets6(g_final_frets);
+    put(" local="); put_frets6(g_local_frets);
+    put(" ext="); put_frets6(g_ext_frets);
+    put(" mask="); put_hex2(g_pressed_mask);
     log_out();
 }
 
-static NOINLINE void log_fret_change(int64_t now_ms, uint8_t old_fret, uint8_t new_fret) {
-    out_len = 0u;
-    put("airguitar-neck: fret t_mos="); put_i64(now_ms);
-    put(" "); put_u64(old_fret); put("->"); put_u64(new_fret);
-    put(" raw_fret="); put_u64(g_nt.raw_fret);
-    put(" x_filt_mm="); put_f2(g_nt.x_filt_mm);
-    put(" x_raw_mm="); put_f2(g_nt.x_raw_mm);
-    put(" a_lin_x="); put_f2(g_nt.a_lin_x);
-    put(" g_body_x="); put_f2(g_nt.gx_body);
-    log_out();
-}
-
-static NOINLINE void log_touch_change(int64_t now_ms, uint8_t old_mask, uint8_t new_mask, uint32_t count) {
-    char sbuf[32];
-    ag_format_strings_mask(new_mask, sbuf, sizeof(sbuf));
-    out_len = 0u;
-    put("airguitar-neck: touch t_mos="); put_i64(now_ms);
-    put(" count="); put_u64(count);
-    put(" mask="); put_hex2(old_mask); put("->"); put_hex2(new_mask);
-    put(" strings="); put(sbuf);
-    if (count > 0u && !g_sim_touch_override) {
-        put(" pts=[");
-        for (uint32_t i = 0u; i < count && i < 5u; i++) {
-            if (i > 0u) put(",");
-            put("("); put_i64(g_last_pts[i].x); put(","); put_i64(g_last_pts[i].y); put(")");
-        }
-        put("]");
-    }
-    log_out();
-}
-
-static NOINLINE void do_calibrate(int64_t now_ms, uint32_t seq, int64_t t_atom_ms, const char* act_name) {
-    nt_calibrate(&g_nt, now_ms);
-    log_calibration(now_ms, seq, t_atom_ms, act_name);
-    (void)emit_state(now_ms);
-    /* Display refresh happens asynchronously in k32_tick (zero QSPI delay in k32_event) */
-}
-
-static NOINLINE void do_reset(int64_t now_ms, uint32_t seq, int64_t t_atom_ms) {
-    nt_reset(&g_nt, now_ms);
-    out_len = 0u;
-    put("airguitar-neck: reset t_mos="); put_i64(now_ms);
-    put(" t_atom="); put_i64(t_atom_ms);
-    put(" seq="); put_u64(seq);
-    put(" cal=0");
-    log_out();
-    (void)emit_state(now_ms);
-    /* Display refresh happens asynchronously in k32_tick (zero QSPI delay in k32_event) */
-}
-
-/* ---- Touch polling (5-point CST9220 -> 6-bit string mask + HUD zero tap) ---- */
+/* ---- 100 Hz 5-point touch polling (Frets 1..4 + CAPO HUD button) ----- */
 static NOINLINE void poll_touch(int64_t now_ms) {
-    uint8_t new_mask = g_sim_touch_override ? g_sim_strings_mask : 0u;
+    int8_t next_local[AG_NUM_STRINGS];
+    for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
+        next_local[s] = g_sim_override ? g_sim_frets[s] : 0;
+    }
     uint32_t cnt = 0u;
-    uint8_t hud_zero_touched = 0u;
+    uint8_t capo_touched = 0u;
 
     if (g_touch_ok) {
         int32_t n = k32_touch_read(g_last_pts, 5u);
         if (n > 0) {
-            g_sim_touch_override = 0u;
-            new_mask = 0u;
+            g_sim_override = 0u;
+            for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) next_local[s] = 0;
             cnt = (uint32_t)n;
             if (cnt > 5u) cnt = 5u;
-            for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) g_touch_x[s] = -1;
             for (uint32_t i = 0u; i < cnt; i++) {
                 int32_t px = g_last_pts[i].x;
                 int32_t py = g_last_pts[i].y;
-                if (py < 44 && px < 176) {
-                    hud_zero_touched = 1u;
+                /* Top-center CAPO +0/+4/+8 pill */
+                if (py < 44 && px >= 160 && px <= 320) {
+                    capo_touched = 1u;
                     continue;
                 }
                 if (py < HUD_H || py >= g_disp_h) continue;
                 int32_t lane = (py - HUD_H) / LANE_H;
                 if (lane < 0) lane = 0;
                 if (lane >= (int32_t)AG_NUM_STRINGS) lane = (int32_t)AG_NUM_STRINGS - 1;
-                int32_t s = ((int32_t)AG_NUM_STRINGS - 1) - lane;
-                new_mask |= (uint8_t)(1u << s);
-                g_touch_x[s] = px;
+                uint32_t s = (AG_NUM_STRINGS - 1u) - (uint32_t)lane;
+                int32_t col = px / COL_W;
+                if (col < 0) col = 0;
+                if (col >= (int32_t)NUM_COLS) col = (int32_t)NUM_COLS - 1;
+                int8_t fret = (int8_t)(1 + col); /* Frets 1..4 */
+                if (fret > next_local[s]) next_local[s] = fret;
             }
-        } else if (n == 0 && !g_sim_touch_override) {
-            for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) g_touch_x[s] = -1;
         }
     }
 
-    /* Debounced tap on top-left HUD pill calibrates / re-zeros reference */
-    if (hud_zero_touched) {
-        if (!g_hud_tap_latched) {
-            g_hud_tap_latched = 1u;
-            do_calibrate(now_ms, 0u, now_ms, "touch_hud_zero");
+    if (capo_touched) {
+        if (!g_capo_tap_latched) {
+            g_capo_tap_latched = 1u;
+            g_capo_offset = (g_capo_offset == 0u) ? 4u : ((g_capo_offset == 4u) ? 8u : 0u);
+            (void)recompute_final_frets();
+            log_frets_change(now_ms, "capo");
+            (void)emit_state(now_ms);
         }
     } else {
-        g_hud_tap_latched = 0u;
+        g_capo_tap_latched = 0u;
     }
 
-    if (g_sim_touch_override) {
+    if (g_sim_override) {
         cnt = 0u;
         for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
-            if (new_mask & (1u << s)) {
-                cnt++;
-                g_touch_x[s] = 240;
-            } else {
-                g_touch_x[s] = -1;
+            if (next_local[s] > 0) cnt++;
+        }
+    }
+    g_touch_count = cnt;
+
+    /* Clear stale ext frets if Mosaico #3 disconnected (> 8 s silence) */
+    int ext_cleared = 0;
+    if (!g_sim_ext_override && (now_ms - g_last_ext_rx_ms) > EXT_STALE_CLEAR_MS) {
+        for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
+            if (g_ext_frets[s] != 0) {
+                g_ext_frets[s] = 0;
+                ext_cleared = 1;
             }
         }
     }
 
-    g_touch_count = cnt;
-    if (new_mask != g_strings_mask) {
-        uint8_t old_mask = g_strings_mask;
-        g_strings_mask = new_mask;
-        log_touch_change(now_ms, old_mask, new_mask, cnt);
+    int local_changed = 0;
+    for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
+        if (next_local[s] != g_local_frets[s]) {
+            g_local_frets[s] = next_local[s];
+            local_changed = 1;
+        }
+    }
+
+    if (local_changed || ext_cleared) {
+        (void)recompute_final_frets();
+        log_frets_change(now_ms, ext_cleared ? "ext_stale" : "touch");
         (void)emit_state(now_ms);
     }
 }
 
-/* ---- HTTP query parser & JSON status responder ----------------------- */
+/* ---- HTTP helpers & status responder --------------------------------- */
 static int path_eq(const char* p, uint32_t n, const char* lit) {
     uint32_t m = slen(lit);
     if (n != m) return 0;
@@ -752,7 +669,6 @@ static int query_get_i32(const char* q, const char* qend, const char* key, int32
                 const char* v = p + klen + 1u;
                 int neg = 0;
                 if (v < amp && *v == '-') { neg = 1; v++; }
-                else if (v < amp && *v == '+') { v++; }
                 if (v >= amp || *v < '0' || *v > '9') return 0;
                 int32_t acc = 0;
                 while (v < amp && *v >= '0' && *v <= '9') {
@@ -768,17 +684,37 @@ static int query_get_i32(const char* q, const char* qend, const char* key, int32
     return 0;
 }
 
-static int query_has_str(const char* q, const char* qend, const char* key, const char* val) {
-    uint32_t klen = slen(key), vlen = slen(val);
+static int query_get_frets6(const char* q, const char* qend, const char* key, int8_t out[AG_NUM_STRINGS]) {
+    uint32_t klen = slen(key);
     const char* p = q;
     while (p < qend) {
         const char* amp = p;
         while (amp < qend && *amp != '&') amp++;
-        if ((uint32_t)(amp - p) == klen + 1u + vlen && p[klen] == '=') {
-            uint32_t j = 0u, k = 0u;
+        if ((uint32_t)(amp - p) > klen && p[klen] == '=') {
+            uint32_t j = 0u;
             while (j < klen && p[j] == key[j]) j++;
-            while (k < vlen && p[klen + 1u + k] == val[k]) k++;
-            if (j == klen && k == vlen) return 1;
+            if (j == klen) {
+                const char* v = p + klen + 1u;
+                for (uint32_t idx = 0u; idx < AG_NUM_STRINGS; idx++) {
+                    int neg = 0;
+                    if (v < amp && *v == '-') { neg = 1; v++; }
+                    if (v >= amp || *v < '0' || *v > '9') return 0;
+                    int32_t acc = 0;
+                    while (v < amp && *v >= '0' && *v <= '9') {
+                        acc = acc * 10 + (*v - '0');
+                        v++;
+                    }
+                    int32_t val = neg ? -acc : acc;
+                    if (val < 0) val = 0;
+                    if (val > (int32_t)AG_MAX_FRET) val = (int32_t)AG_MAX_FRET;
+                    out[idx] = (int8_t)val;
+                    if (idx + 1u < AG_NUM_STRINGS) {
+                        if (v >= amp || (*v != ',' && *v != '.')) return 0;
+                        v++;
+                    }
+                }
+                return 1;
+            }
         }
         p = (amp < qend) ? amp + 1 : qend;
     }
@@ -787,34 +723,20 @@ static int query_has_str(const char* q, const char* qend, const char* key, const
 
 static NOINLINE void build_status_json(int64_t now_ms) {
     char sbuf[32];
-    ag_format_strings_mask(g_strings_mask, sbuf, sizeof(sbuf));
-    int32_t xmm = (int32_t)(g_nt.x_filt_mm + (g_nt.x_filt_mm >= 0.0f ? 0.5f : -0.5f));
-    int32_t xraw = (int32_t)(g_nt.x_raw_mm + (g_nt.x_raw_mm >= 0.0f ? 0.5f : -0.5f));
-    int32_t vx_mms = (int32_t)(g_nt.vx_ms * 1000.0f);
-
+    ag_format_strings_mask(g_pressed_mask, sbuf, sizeof(sbuf));
     out_len = 0u;
-    put("{\"ok\":true,\"pod\":\"airguitar-neck\",\"calibrated\":");
-    put(g_nt.calibrated ? "true" : "false");
-    put(",\"fret\":"); put_u64(g_nt.fret);
-    put(",\"raw_fret\":"); put_u64(g_nt.raw_fret);
-    put(",\"x_mm\":"); put_i64(xmm);
-    put(",\"x_raw_mm\":"); put_i64(xraw);
-    put(",\"vx_mm_s\":"); put_i64(vx_mms);
-    put(",\"mm_per_fret\":"); put_f2(g_nt.mm_per_fret);
-    put(",\"strings_mask\":"); put_u64(g_strings_mask);
+    put("{\"ok\":true,\"pod\":\"airguitar-neck\",\"mode\":\"8fret-dual\"");
+    put(",\"calibrated\":"); put(g_calibrated ? "true" : "false");
+    put(",\"capo\":"); put_u64(g_capo_offset);
+    put(",\"fret\":"); put_u64(g_max_fret);
+    put(",\"frets\":"); put_frets6(g_final_frets);
+    put(",\"local_frets\":"); put_frets6(g_local_frets);
+    put(",\"ext_frets\":"); put_frets6(g_ext_frets);
+    put(",\"ext_online\":"); put(is_ext_online(now_ms) ? "true" : "false");
+    put(",\"ext_rx\":"); put_u64(g_ext_rx_count);
+    put(",\"strings_mask\":"); put_u64(g_pressed_mask);
     put(",\"strings\":\""); put(sbuf); put("\"");
     put(",\"touches\":"); put_u64(g_touch_count);
-    put(",\"sim_touch\":"); put(g_sim_touch_override ? "true" : "false");
-    put(",\"imu_ok\":"); put(g_imu.ready ? "true" : "false");
-    put(",\"imu_chip_id\":"); put_u64(g_imu.chip_id);
-    put(",\"imu_samples\":"); put_u64(g_nt.imu_samples);
-    put(",\"stationary\":"); put(g_nt.is_stationary ? "true" : "false");
-    put(",\"a_lin_x\":"); put_f2(g_nt.a_lin_x);
-    put(",\"g_ref\":"); put_f2(g_nt.g_ref);
-    put(",\"g_body\":["); put_f2(g_nt.gx_body); put(","); put_f2(g_nt.gy_body); put(","); put_f2(g_nt.gz_body); put("]");
-    put(",\"a_meas\":["); put_f2(g_nt.ax_meas); put(","); put_f2(g_nt.ay_meas); put(","); put_f2(g_nt.az_meas); put("]");
-    put(",\"gyro\":["); put_f2(g_nt.gx_meas); put(","); put_f2(g_nt.gy_meas); put(","); put_f2(g_nt.gz_meas); put("]");
-    put(",\"display\":["); put_i64(g_disp_w); put(","); put_i64(g_disp_h); put("]");
     put(",\"disp_ok\":"); put(g_disp_ok ? "true" : "false");
     put(",\"touch_ok\":"); put(g_touch_ok ? "true" : "false");
     put(",\"last_strum_seq\":"); put_u64(g_last_strum_seq);
@@ -832,15 +754,15 @@ K32_EXPORT("k32_alloc") uint32_t k32_alloc(uint32_t size) {
 
 K32_EXPORT("k32_init") int32_t k32_init(void) {
     int64_t now_ms = k32_time_ms();
-    int32_t mm_fret = env_int("MM_PER_FRET", 25);
-    int32_t neck_sign = env_int("NECK_SIGN", 1);
-    uint32_t imu_bus = (uint32_t)env_int("IMU_I2C_BUS", (int32_t)BMI270_DEFAULT_BUS);
-    uint8_t imu_addr = (uint8_t)env_int("IMU_I2C_ADDR", (int32_t)BMI270_DEFAULT_ADDR);
-
-    nt_init(&g_nt, (float)mm_fret, (float)neck_sign);
-    for (uint32_t i = 0u; i < AG_NUM_STRINGS; i++) {
-        g_touch_x[i] = -1;
-        g_ui_touch_x[i] = -1;
+    g_calibrated = 1u;
+    g_capo_offset = 0u;
+    for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
+        g_local_frets[s] = 0;
+        g_ext_frets[s] = 0;
+        g_final_frets[s] = 0;
+        g_sim_frets[s] = 0;
+        g_ui_local_frets[s] = -1;
+        g_ui_ext_frets[s] = -1;
     }
 
     int32_t fmt = 0;
@@ -854,28 +776,18 @@ K32_EXPORT("k32_init") int32_t k32_init(void) {
     }
 
     k32_touch_point_t dummy[1];
-    int32_t trc = k32_touch_read(dummy, 1u);
-    g_touch_ok = (trc >= 0) ? 1 : 0;
-
-    int32_t irc = bmi270_wasm_init(&g_imu, imu_bus, imu_addr);
+    g_touch_ok = (k32_touch_read(dummy, 1u) >= 0) ? 1 : 0;
 
     out_len = 0u;
-    put("airguitar-neck: init t_mos="); put_i64(now_ms);
+    put("airguitar-neck: init 8fret-dual t_mos="); put_i64(now_ms);
     put(" disp="); put_i64(g_disp_w); put("x"); put_i64(g_disp_h);
     put(" disp_ok="); put_u64((uint32_t)g_disp_ok);
     put(" touch_ok="); put_u64((uint32_t)g_touch_ok);
-    put(" imu_rc="); put_i64(irc);
-    put(" imu_id="); put_hex2(g_imu.chip_id);
-    put(" imu_cfg="); put_u64(g_imu.config_uploaded);
-    put(" mm_per_fret="); put_f2(g_nt.mm_per_fret);
-    put(" neck_sign="); put_i64(neck_sign < 0 ? -1 : 1);
     log_out();
 
     if (g_disp_ok) {
-        draw_full_screen();
-        g_last_hud_draw_ms = now_ms;
+        draw_full_screen(now_ms);
     }
-    g_last_tick_ms = now_ms;
     (void)emit_state(now_ms);
     return 0;
 }
@@ -885,71 +797,88 @@ K32_EXPORT("k32_event") int32_t k32_event(uint32_t topic_ptr, uint32_t topic_len
     const char* data = (const char*)(uintptr_t)ptr;
     int64_t now_ms = k32_time_ms();
 
-    if (ag_topic_eq(topic, topic_len, AG_TOPIC_CONTROL)) {
-        ag_control_msg_t msg;
-        if (!ag_decode_control(data, len, &msg)) return 0;
-        g_ctrl_count++;
-        if (msg.action == AG_CTRL_CALIBRATE || msg.action == AG_CTRL_RECALIBRATE) {
-            do_calibrate(now_ms, msg.seq, msg.t_atom_ms, ag_ctrl_action_name(msg.action));
-        } else if (msg.action == AG_CTRL_RESET) {
-            do_reset(now_ms, msg.seq, msg.t_atom_ms);
+    /* 1. Extended fretboard (Mosaico #3 Frets 5..8) */
+    if (ag_topic_eq(topic, topic_len, AG_TOPIC_NECKEXT)) {
+        ag_neckext_msg_t ext;
+        if (!ag_decode_neckext(data, len, &ext)) return 0;
+        g_ext_rx_count++;
+        g_last_ext_rx_ms = now_ms;
+        g_sim_ext_override = 0u;
+        int ext_diff = 0;
+        for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
+            int8_t f = ext.frets[s];
+            if (f < 0) f = 0;
+            if (f > (int8_t)AG_MAX_FRET) f = (int8_t)AG_MAX_FRET;
+            if (f != g_ext_frets[s]) {
+                g_ext_frets[s] = f;
+                ext_diff = 1;
+            }
+        }
+        if (ext_diff) {
+            (void)recompute_final_frets();
+            log_frets_change(now_ms, "neckext");
+            (void)emit_state(now_ms);
         }
         return 0;
     }
 
+    /* 2. Control events (AtomS3 Lite / Mosaico #2 SET REF / RESET) */
+    if (ag_topic_eq(topic, topic_len, AG_TOPIC_CONTROL)) {
+        ag_control_msg_t msg;
+        if (!ag_decode_control(data, len, &msg)) return 0;
+        g_ctrl_count++;
+        g_calibrated = 1u;
+        if (msg.action == AG_CTRL_RESET) {
+            g_capo_offset = 0u;
+            g_sim_override = 0u;
+            g_sim_ext_override = 0u;
+            (void)recompute_final_frets();
+        }
+        log_frets_change(now_ms, ag_ctrl_action_name(msg.action));
+        (void)emit_state(now_ms);
+        return 0;
+    }
+
+    /* 3. Strum / Pluck events (Mosaico #2 or AtomS3 Lite) — ZERO QSPI/I2C! */
     if (ag_topic_eq(topic, topic_len, AG_TOPIC_STRUM)) {
         ag_strum_msg_t strum;
         if (!ag_decode_strum(data, len, &strum)) return 0;
         g_last_strum_seq = strum.seq;
 
-        /* Desync rescue: if airguitar-neck restarted while AtomS3 Lite was
-         * already calibrated (sending strum instead of control), auto-lock
-         * reference on first strum so neck X movement is never permanently stuck. */
-        if (!g_nt.calibrated) {
-            do_calibrate(now_ms, strum.seq, strum.t_atom_ms, "auto_cal_on_strum");
-        }
-
-        /* Emit airguitar.play FIRST with zero blocking I2C or QSPI display calls!
-         * Touch & IMU are already kept fresh every ~15-20 ms by k32_tick. */
-        uint8_t latch_fret = g_nt.fret;
-        int32_t latch_xmm = (int32_t)(g_nt.x_filt_mm + (g_nt.x_filt_mm >= 0.0f ? 0.5f : -0.5f));
-        nt_latch_strum(&g_nt, now_ms, NT_LOOKBACK_MS, &latch_fret, &latch_xmm);
-
         uint8_t pm = (uint8_t)(strum.pluck_mask & AG_ALL_STRINGS_MASK);
+        uint8_t active_mask = pm ? pm : (g_pressed_mask ? g_pressed_mask : AG_ALL_STRINGS_MASK);
+
+        uint8_t max_active_fret = 0u;
+        for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
+            if ((active_mask & (1u << s)) && g_final_frets[s] > (int8_t)max_active_fret) {
+                max_active_fret = (uint8_t)g_final_frets[s];
+            }
+        }
 
         ag_play_msg_t play;
         play.seq = strum.seq;
-        play.calibrated = g_nt.calibrated;
-        if (pm != 0u) {
-            /* Individual string pluck / swipe from Mosaico #2 strummer:
-             * play ONLY the plucked string(s). If other strings are held on
-             * Mosaico #1 but the plucked string itself is not fretted, ring
-             * it open (fret 0); otherwise apply the latched neck fret. */
-            play.strings_mask = pm;
-            if (g_strings_mask != 0u && (pm & g_strings_mask) == 0u) {
-                play.fret = 0u;
-            } else {
-                play.fret = latch_fret;
-            }
-        } else {
-            play.fret = latch_fret;
-            play.strings_mask = g_strings_mask;
-        }
-        play.x_mm = latch_xmm;
+        play.calibrated = g_calibrated;
+        play.fret = max_active_fret;
+        play.strings_mask = active_mask;
+        play.x_mm = (int32_t)g_capo_offset * 25;
         play.t_atom_ms = strum.t_atom_ms;
         play.t_mosaico_ms = now_ms;
+        play.has_frets = 1u;
+        for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
+            play.frets[s] = g_final_frets[s];
+        }
 
         uint32_t n = ag_encode_play(ev_buf, sizeof(ev_buf), &play);
         int32_t rc = (n > 0u) ? k32_event_emit(AG_TOPIC_PLAY, AG_TOPIC_PLAY_LEN, ev_buf, n) : K32_ERR_TOOBIG;
         g_play_count++;
 
-        /* Schedule visual strum flash for next k32_tick (never block k32_event!) */
+        /* Schedule visual strum flash for next k32_tick (zero QSPI in k32_event!) */
         if (pm != 0u) {
             g_pluck_flash_mask = pm;
             g_flash_mask = pm;
         } else {
             g_pluck_flash_mask = 0u;
-            g_flash_mask = (g_strings_mask != 0u) ? g_strings_mask : AG_ALL_STRINGS_MASK;
+            g_flash_mask = active_mask;
         }
         g_flash_until_ms = now_ms + 140;
 
@@ -957,16 +886,13 @@ K32_EXPORT("k32_event") int32_t k32_event(uint32_t topic_ptr, uint32_t topic_len
         ag_format_strings_mask(play.strings_mask, sbuf, sizeof(sbuf));
         out_len = 0u;
         put("airguitar-neck: play t_mos="); put_i64(now_ms);
-        put(" t_atom="); put_i64(strum.t_atom_ms);
         put(" seq="); put_u64(play.seq);
-        put(" cal="); put_u64(play.calibrated);
         put(" fret="); put_u64(play.fret);
-        put(" raw_fret="); put_u64(g_nt.raw_fret);
-        put(" x_mm="); put_i64(play.x_mm);
+        put(" f="); put_frets6(play.frets);
         put(" mask="); put_hex2(play.strings_mask);
         put(" pm="); put_hex2(pm);
         put(" strings="); put(sbuf);
-        put(" emit_rc="); put_i64(rc);
+        put(" rc="); put_i64(rc);
         log_out();
         return 0;
     }
@@ -977,37 +903,14 @@ K32_EXPORT("k32_event") int32_t k32_event(uint32_t topic_ptr, uint32_t topic_len
 K32_EXPORT("k32_tick") int32_t k32_tick(uint32_t uptime_ms) {
     (void)uptime_ms;
     int64_t now_ms = k32_time_ms();
-    int64_t dt_ms = now_ms - g_last_tick_ms;
-    if (dt_ms <= 0) dt_ms = 10;
-    if (dt_ms > 60) dt_ms = 60;
-    g_last_tick_ms = now_ms;
-
-    /* 1. Read BMI270 IMU and update 3D orientation + local-X neck tracker */
-    if (g_imu.ready) {
-        float ax, ay, az, gx, gy, gz;
-        if (bmi270_wasm_read(&g_imu, &ax, &ay, &az, &gx, &gy, &gz) == 0) {
-            uint8_t prev_fret = g_nt.fret;
-            nt_update_imu(&g_nt, ax, ay, az, gx, gy, gz, (float)dt_ms * 0.001f, now_ms);
-            if (g_nt.calibrated && g_nt.fret != prev_fret) {
-                log_fret_change(now_ms, prev_fret, g_nt.fret);
-                (void)emit_state(now_ms);
-            }
-        }
-    }
-
-    /* 2. Poll 5-point touch panel */
     poll_touch(now_ms);
 
-    /* 3. Periodic telemetry heartbeat (250 ms while moving, 1000 ms idle) */
-    int64_t hb_ms = (g_nt.calibrated && !g_nt.is_stationary) ? 250 : 1000;
-    if ((now_ms - g_last_state_emit_ms) >= hb_ms) {
+    if ((now_ms - g_last_state_emit_ms) >= 1500) {
         (void)emit_state(now_ms);
     }
 
-    /* 4. Dirty-region AMOLED refresh */
     update_display(now_ms);
-
-    /* Return 1 to request fast 10 ms ticks for IMU + touch responsiveness */
+    /* Return 1 for fast 10 ms (100 Hz) touch polling */
     return 1;
 }
 
@@ -1024,28 +927,21 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
     uint32_t path_len = (uint32_t)(qmark - uri);
     const char* q = (qmark < uri_end) ? qmark + 1 : uri_end;
 
-    /* Strip optional Ingress prefixes (/airguitar/neck or /neck) */
     const char* path = uri;
     if (path_starts_with(path, path_len, "/airguitar/neck")) {
-        path += 15u;
-        path_len -= 15u;
+        path += 15u; path_len -= 15u;
     } else if (path_starts_with(path, path_len, "/neck")) {
-        path += 5u;
-        path_len -= 5u;
+        path += 5u; path_len -= 5u;
     }
-    if (path_len == 0u) {
-        path = "/";
-        path_len = 1u;
-    }
+    if (path_len == 0u) { path = "/"; path_len = 1u; }
 
     int64_t now_ms = k32_time_ms();
 
     if (path_eq(path, path_len, "/calibrate") || path_eq(path, path_len, "/cal")) {
-        if (query_has_str(q, uri_end, "action", "reset")) {
-            do_reset(now_ms, 0u, now_ms);
-        } else {
-            do_calibrate(now_ms, 0u, now_ms, "http_calibrate");
-        }
+        g_calibrated = 1u;
+        g_capo_offset = 0u;
+        (void)recompute_final_frets();
+        (void)emit_state(now_ms);
         build_status_json(now_ms);
         k32_resp_begin(200, "application/json", 16u);
         k32_resp_write(out_buf, out_len);
@@ -1055,106 +951,62 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
 
     if (path_eq(path, path_len, "/sim")) {
         int32_t v = 0;
-        uint8_t prev_fret = g_nt.fret;
-        uint8_t prev_mask = g_strings_mask;
-        int state_changed = 0;
+        int8_t parsed[AG_NUM_STRINGS];
+        int changed = 0;
 
         if (query_get_i32(q, uri_end, "clear", &v) && v != 0) {
-            g_sim_touch_override = 0u;
-            g_sim_strings_mask = 0u;
-            g_strings_mask = 0u;
-            for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) g_touch_x[s] = -1;
-            state_changed = 1;
-        }
-
-        if (query_get_i32(q, uri_end, "cal", &v)) {
-            if (v) {
-                do_calibrate(now_ms, 0u, now_ms, "sim_calibrate");
-            } else {
-                do_reset(now_ms, 0u, now_ms);
-            }
-            state_changed = 1;
-        }
-
-        if (query_get_i32(q, uri_end, "imu", &v) && v != 0) {
-            int32_t ax_m = 0, ay_m = 0, az_m = 9807;
-            int32_t gx_m = 0, gy_m = 0, gz_m = 0;
-            int32_t dt_ms = 10, steps = 1, align = 0;
-            (void)query_get_i32(q, uri_end, "ax", &ax_m);
-            (void)query_get_i32(q, uri_end, "ay", &ay_m);
-            (void)query_get_i32(q, uri_end, "az", &az_m);
-            (void)query_get_i32(q, uri_end, "gx", &gx_m);
-            (void)query_get_i32(q, uri_end, "gy", &gy_m);
-            (void)query_get_i32(q, uri_end, "gz", &gz_m);
-            (void)query_get_i32(q, uri_end, "dt_ms", &dt_ms);
-            (void)query_get_i32(q, uri_end, "steps", &steps);
-            (void)query_get_i32(q, uri_end, "align", &align);
-            if (dt_ms < 2) dt_ms = 2;
-            if (dt_ms > 60) dt_ms = 60;
-            if (steps < 1) steps = 1;
-            if (steps > 500) steps = 500;
-
-            float ax = (float)ax_m * 0.001f;
-            float ay = (float)ay_m * 0.001f;
-            float az = (float)az_m * 0.001f;
-            float gx = (float)gx_m * 0.001f;
-            float gy = (float)gy_m * 0.001f;
-            float gz = (float)gz_m * 0.001f;
-
-            if (align) {
-                g_nt.have_imu_sample = 1u;
-                g_nt.ax_meas = ax; g_nt.ay_meas = ay; g_nt.az_meas = az;
-                nt_align_to_accel(&g_nt, ax, ay, az);
-            }
-            for (int32_t s = 0; s < steps; s++) {
-                nt_update_imu(&g_nt, ax, ay, az, gx, gy, gz, (float)dt_ms * 0.001f, now_ms);
-            }
-            nt_ring_fill(&g_nt, now_ms);
-            state_changed = 1;
-        }
-
-        if (query_get_i32(q, uri_end, "x_mm", &v)) {
-            if (!g_nt.calibrated) g_nt.calibrated = 1u;
-            nt_set_sim_position(&g_nt, (float)v, now_ms);
-            state_changed = 1;
-        }
-
-        if (query_get_i32(q, uri_end, "fret", &v)) {
-            if (v < 0) v = 0;
-            if (v > (int32_t)AG_MAX_FRET) v = (int32_t)AG_MAX_FRET;
-            if (!g_nt.calibrated) g_nt.calibrated = 1u;
-            nt_set_sim_position(&g_nt, (float)v * g_nt.mm_per_fret, now_ms);
-            state_changed = 1;
-        }
-
-        int32_t mask_v = -1;
-        if (query_get_i32(q, uri_end, "strings", &v)) mask_v = v;
-        else if (query_get_i32(q, uri_end, "mask", &v)) mask_v = v;
-        if (mask_v >= 0) {
-            g_sim_touch_override = 1u;
-            g_sim_strings_mask = (uint8_t)(mask_v & AG_ALL_STRINGS_MASK);
-            g_strings_mask = g_sim_strings_mask;
-            g_touch_count = 0u;
+            g_sim_override = 0u;
+            g_sim_ext_override = 0u;
             for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
-                if (g_strings_mask & (1u << s)) {
-                    g_touch_count++;
-                    g_touch_x[s] = 240;
-                } else {
-                    g_touch_x[s] = -1;
-                }
+                g_sim_frets[s] = 0;
+                g_local_frets[s] = 0;
+                g_ext_frets[s] = 0;
             }
-            state_changed = 1;
+            changed = 1;
+        }
+        if (query_get_i32(q, uri_end, "capo", &v)) {
+            if (v == 0 || v == 4 || v == 8) {
+                g_capo_offset = (uint8_t)v;
+                changed = 1;
+            }
+        }
+        if (query_get_frets6(q, uri_end, "f", parsed)) {
+            g_sim_override = 1u;
+            for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
+                g_sim_frets[s] = parsed[s];
+                g_local_frets[s] = parsed[s];
+            }
+            changed = 1;
+        }
+        if (query_get_frets6(q, uri_end, "ext", parsed)) {
+            g_sim_ext_override = 1u;
+            g_last_ext_rx_ms = now_ms;
+            for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
+                g_ext_frets[s] = parsed[s];
+            }
+            changed = 1;
+        }
+        /* Legacy single-fret + strings mask helper (?fret=5&strings=7) */
+        int32_t lfret = -1, lmask = -1;
+        if (query_get_i32(q, uri_end, "fret", &v)) lfret = v;
+        if (query_get_i32(q, uri_end, "strings", &v)) lmask = v;
+        else if (query_get_i32(q, uri_end, "mask", &v)) lmask = v;
+        if (lfret >= 0 || lmask >= 0) {
+            int8_t fv = (lfret >= 0) ? (int8_t)(lfret > (int32_t)AG_MAX_FRET ? (int32_t)AG_MAX_FRET : lfret) : 1;
+            uint8_t mv = (lmask >= 0) ? (uint8_t)(lmask & AG_ALL_STRINGS_MASK) : AG_ALL_STRINGS_MASK;
+            g_sim_override = 1u;
+            for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
+                int8_t val = (mv & (1u << s)) ? fv : 0;
+                g_sim_frets[s] = val;
+                g_local_frets[s] = val;
+            }
+            changed = 1;
         }
 
-        if (g_nt.fret != prev_fret) {
-            log_fret_change(now_ms, prev_fret, g_nt.fret);
-        }
-        if (g_strings_mask != prev_mask) {
-            log_touch_change(now_ms, prev_mask, g_strings_mask, g_touch_count);
-        }
-        if (state_changed) {
+        if (changed) {
+            (void)recompute_final_frets();
+            log_frets_change(now_ms, "sim");
             (void)emit_state(now_ms);
-            update_display(now_ms);
         }
 
         build_status_json(now_ms);

@@ -1,0 +1,54 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: airguitar-neck-ext
+  namespace: default
+  labels:
+    app: airguitar
+    role: neck-ext
+  annotations:
+    kube32.io/wasm-base64: "@airguitar-neck-ext.wasm"
+    kube32.io/event-topics: "airguitar.play"
+    kube32.io/wasm-stack: "8Ki"
+    kube32.io/tick-interval: "50ms"
+    kube32.io/core: "0"
+spec:
+  enableServiceLinks: false
+  nodeSelector:
+    kube32.io/board: esp-mosaico
+    geektar.io/role: neck-ext
+  containers:
+    - name: neck-ext
+      image: wasm://inline/airguitar-neck-ext
+      ports:
+        - name: http
+          containerPort: 7000
+      env:
+        - name: BASE_FRET
+          value: "5"
+      resources:
+        requests:
+          memory: 64Ki
+          hardware.kube32.io/tft-display: "1"
+          hardware.kube32.io/touch: "1"
+        limits:
+          memory: 64Ki
+      securityContext:
+        capabilities:
+          add: [CHANNEL_IPC, DISPLAY, TOUCH]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: airguitar-neck-ext
+  namespace: default
+  annotations:
+    kube32.io/notes: "ESP-Mosaico #3 480x480 AMOLED extended guitar fretboard (Frets 5-8) emitting airguitar.neckext"
+spec:
+  selector:
+    app: airguitar
+    role: neck-ext
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

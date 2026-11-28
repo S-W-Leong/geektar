@@ -5,14 +5,12 @@ KUBE32_ROOT ?= ../../..
 OUT ?= $(KUBE32_ROOT)/images/sd/airguitar-neck.wasm
 
 CFLAGS = --target=wasm32 -Oz -nostdlib -ffreestanding -fno-exceptions -mcpu=mvp -msign-ext -mbulk-memory -Wall -Wextra \
-         -I$(KUBE32_ROOT)/include/runtime \
-         -I$(KUBE32_ROOT)/managed_components/espressif__bmi270_sensor/firmware
-LDFLAGS = -flavor wasm --no-entry --allow-undefined -z stack-size=8192 --initial-memory=65536 --max-memory=65536
+         -I$(KUBE32_ROOT)/include/runtime
+LDFLAGS = -flavor wasm --no-entry --allow-undefined --strip-all -z stack-size=8192 --initial-memory=65536 --max-memory=65536
 
-DEPS = airguitar_neck.c bmi270_wasm.h neck_tracker.h \
+DEPS = airguitar_neck.c \
        ../common/airguitar_proto.h \
-       $(KUBE32_ROOT)/include/runtime/k32_app_abi.h \
-       $(KUBE32_ROOT)/managed_components/espressif__bmi270_sensor/firmware/bmi270_image.h
+       $(KUBE32_ROOT)/include/runtime/k32_app_abi.h
 
 all: $(OUT)
 
