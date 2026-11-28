@@ -206,8 +206,8 @@ typedef struct {
 /* Topic: airguitar.strum */
 typedef struct {
     uint32_t seq;        /* Monotonic strum seq (echoed in airguitar.play) */
-    int64_t  t_atom_ms;  /* k32_time_ms() on AtomS3 Lite */
-    uint32_t press_ms;   /* Button hold duration in ms (0 if HTTP/sim triggered) */
+    int64_t  t_atom_ms;  /* Milliseconds since the strum source booted */
+    uint32_t press_ms;   /* Button hold or estimated motion duration in ms */
 } ag_strum_msg_t;
 
 /* Topic: airguitar.state */

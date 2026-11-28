@@ -2,6 +2,8 @@
 
 `airguitar-cam-strum` runs **directly on ESP-Mosaico (`esp32-d1177a`)** alongside `airguitar-neck` (dual-core `PODCORES=2`, 28.5 MiB free PSRAM, separate `hardware.kube32.io/camera` grant) at **< 50 ms per frame (>= 20 FPS)** with **zero Mac camera** and **zero JPEG encode/decode in the hot loop**.
 
+If camera strums feel late at the demo tempo, switch to the Cardputer-Adv. [Motion strummer setup](CARDPUTER_STRUM.md)
+
 ## On-Device Zero-JPEG Pipeline (ESP-Mosaico `esp32-d1177a`)
 
 ```
