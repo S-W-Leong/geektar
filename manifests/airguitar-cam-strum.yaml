@@ -31,15 +31,21 @@ spec:
         - name: JPEG_Q
           value: "50"
         - name: CAM_ROT
+          value: "90"
+        - name: AXIS
           value: "0"
-        - name: ZONE_Y
-          value: "0.55"
-        - name: HYST_Y
-          value: "0.07"
+        - name: INVERT
+          value: "0"
+        - name: TRIGGER_MODE
+          value: "1"
         - name: MIN_VY
-          value: "0.65"
+          value: "0.70"
+        - name: MIN_DISP
+          value: "0.045"
+        - name: REARM_DISP
+          value: "0.040"
         - name: DEBOUNCE_MS
-          value: "130"
+          value: "90"
         - name: TRACK_TIMEOUT_MS
           value: "500"
         - name: UP_STRUM
@@ -64,7 +70,7 @@ metadata:
   name: airguitar-cam-strum
   namespace: default
   annotations:
-    kube32.io/notes: "Real-time (<50 ms, >=20 FPS) on-device ESP-Mosaico CameraBoard + Tiny-YOLO-Fist-Int8 pod"
+    kube32.io/notes: "Real-time (<50 ms, ~25 FPS) on-device ESP-Mosaico CameraBoard + Tiny-YOLO-Fist-Int8 instant-impulse pod"
 spec:
   selector:
     app: airguitar

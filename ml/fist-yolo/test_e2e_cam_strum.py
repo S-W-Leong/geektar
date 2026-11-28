@@ -95,23 +95,26 @@ def main() -> int:
 
         t = 20000
         down_fired = []
-        for cy in (0.25, 0.34, 0.45, 0.60, 0.76):
+        # Instant frame-1 impulse test: starts at 0.25 -> flicks down 0.06 in 40ms (fires IMMEDIATELY at 0.31, no wait for 0.55!)
+        for idx, cy in enumerate((0.25, 0.31, 0.45, 0.60)):
             r = http_json(
                 "POST",
                 f"{args.cam_url}/detect",
                 cam_hdrs,
                 {"cx": 0.50, "cy": cy, "w": 0.18, "h": 0.20, "conf": 0.92, "t_ms": t, "present": 1},
             )
-            print(f"  DOWN t={t} cy={cy:.2f} -> cy_f={r['cy_filt']:.3f} vy={r['vy']:+.3f} fired={r['strum_fired']} dir={r['dir']} seq={r['seq']} rc={r['emit_rc']}")
+            print(f"  DOWN[{idx}] t={t} cy={cy:.2f} -> p={r.get('p_raw', cy):.3f} vy={r['vy']:+.3f} fired={r['strum_fired']} dir={r['dir']} seq={r['seq']} rc={r['emit_rc']}")
             if r["strum_fired"]:
-                down_fired.append(r)
-            t += 60
-        assert len(down_fired) == 1 and down_fired[0]["dir"] == "down", down_fired
+                down_fired.append((idx, r))
+            t += 40
+        assert len(down_fired) == 1 and down_fired[0][1]["dir"] == "down", down_fired
+        assert down_fired[0][0] == 1, f"Expected INSTANT frame-1 firing at cy=0.31, fired at step {down_fired[0][0]}"
+        down_fired = [down_fired[0][1]]
 
-        # Hover jitter inside hysteresis band (after settling near 0.56, tiny +/-0.008 tremor -> 0 strums)
+        # Hover jitter (+/-0.008 tremor -> 0 strums)
         jitter = 0
-        for cy in (0.68, 0.62, 0.58, 0.565, 0.558, 0.564, 0.556):
-            t += 200
+        for cy in (0.605, 0.598, 0.606, 0.599):
+            t += 40
             r = http_json(
                 "POST",
                 f"{args.cam_url}/detect",
@@ -123,20 +126,23 @@ def main() -> int:
         assert jitter == 0, f"Unexpected jitter strums: {jitter}"
         print("  JITTER strums: 0 (PASS)")
 
-        t += 220
+        # Instant frame-1 UP-STRUM flick from 0.60 -> 0.53 (after >=90ms debounce)
+        t += 120
         up_fired = []
-        for cy in (0.76, 0.64, 0.48, 0.30):
+        for idx, cy in enumerate((0.60, 0.53, 0.38)):
             r = http_json(
                 "POST",
                 f"{args.cam_url}/detect",
                 cam_hdrs,
                 {"cx": 0.50, "cy": cy, "w": 0.18, "h": 0.20, "conf": 0.93, "t_ms": t, "present": 1},
             )
-            print(f"  UP   t={t} cy={cy:.2f} -> cy_f={r['cy_filt']:.3f} vy={r['vy']:+.3f} fired={r['strum_fired']} dir={r['dir']} seq={r['seq']} rc={r['emit_rc']}")
+            print(f"  UP[{idx}]   t={t} cy={cy:.2f} -> p={r.get('p_raw', cy):.3f} vy={r['vy']:+.3f} fired={r['strum_fired']} dir={r['dir']} seq={r['seq']} rc={r['emit_rc']}")
             if r["strum_fired"]:
-                up_fired.append(r)
-            t += 60
-        assert len(up_fired) == 1 and up_fired[0]["dir"] == "up", up_fired
+                up_fired.append((idx, r))
+            t += 40
+        assert len(up_fired) == 1 and up_fired[0][1]["dir"] == "up", up_fired
+        assert up_fired[0][0] == 1, f"Expected INSTANT frame-1 up-strum at cy=0.53, fired at step {up_fired[0][0]}"
+        up_fired = [up_fired[0][1]]
 
         time.sleep(0.5)
         nk2 = http_json("GET", f"{args.neck_url}/status", neck_hdrs)
@@ -154,14 +160,13 @@ def main() -> int:
         matched = [e for e in events if e.get("strum_seq") in cam_seqs and e.get("audio_rc") == 22050]
         assert len(matched) == 2, f"Expected 2 CoreAudio plays for {cam_seqs}, got {events}"
         print("  FULL 3-POD CHAIN VERIFIED: airguitar-cam-strum (esp32-d1177a) -> airguitar-neck (esp32-d1177a) -> airguitar-synth (Mac CoreAudio, audio_rc=22050)!")
+        print("=== 5. Inspect structured kubectl logs airguitar-cam-strum ===")
+        logs = subprocess.check_output(["kubectl", "--context", "mosaico", "logs", "airguitar-cam-strum"], text=True)
+        for line in logs.strip().splitlines()[-12:]:
+            print(" ", line)
+        assert "ev=frame" in logs and "ev=strum" in logs, logs
     finally:
         http_json("POST", f"{args.cam_url}/config", cam_hdrs, {"auto_cam": 1})
-
-    print("=== 5. Inspect structured kubectl logs airguitar-cam-strum ===")
-    logs = subprocess.check_output(["kubectl", "--context", "mosaico", "logs", "airguitar-cam-strum"], text=True)
-    for line in logs.strip().splitlines()[-12:]:
-        print(" ", line)
-    assert "ev=frame" in logs and "ev=strum" in logs, logs
 
     print("\nALL ON-DEVICE ESP-MOSAICO AIRGUITAR-CAM-STRUM E2E CHECKS PASSED!")
     return 0

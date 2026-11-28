@@ -58,7 +58,7 @@ kubectl --context mosaico get pods -o wide
 |---|---|
 | `GET /status` (or `/`) | Live `mode`, `fps`, `capture_ms`, `decode_ms` (`0`), `infer_ms`, `total_ms`, `frames`, `model_loaded`, `last_conf`, `cx`, `cy`, `vy`, `strum_count`, `armed_down`, `armed_up`, `config`, `camera` |
 | `GET /frame.jpg` | On-demand hardware-encoded JPEG snapshot (`?quality=50`) via persistent stream |
-| `POST /config` | Live-tune `auto_cam` (`0/1`), `cam_rot` (`0/90/180/270`), `zone_y`, `hyst_y`, `min_vy`, `min_conf`, `debounce_ms`, `track_timeout_ms`, `up_strum`, `log_every`, `reload_model=1` |
+| `POST /config` | Live-tune `rot` (`0/90/180/270`, default `90` for upright guitar posture), `axis` (`y/x`), `invert` (`0/1`), `mode` (`impulse/zone`, default `impulse`), `auto_cam` (`0/1`), `min_vy`, `min_disp`, `rearm_disp`, `min_conf`, `debounce_ms`, `track_timeout_ms`, `up_strum`, `log_every`, `reload_model=1` |
 | `POST /detect` | External/manual detection override `{cx, cy, w, h, conf, t_ms, present}` |
 | `POST /reset` | Reset 1-Euro filter & re-arm (`?emit_ctrl=1` to emit `airguitar.control` reset) |
 | `POST /strum` | Direct test strum trigger (`?up=1` for up-strum) |

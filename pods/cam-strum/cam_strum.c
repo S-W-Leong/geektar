@@ -1,27 +1,29 @@
 /*
- * airguitar-cam-strum: Real-time (<50 ms, >=20 FPS) on-device ESP-Mosaico
+ * airguitar-cam-strum: Real-time (<50 ms, ~25 FPS) on-device ESP-Mosaico
  * Camera + Quantized Tiny-YOLO-Fist-Int8 strumming Wasm pod (geektar).
  *
  * Zero-JPEG hot loop (runs inside k32_tick on ESP-Mosaico esp32-d1177a):
- *   1. Captures a native 48x32x3 signed int8 YCbCr tensor directly from the
- *      persistent 25 FPS DVP CameraBoard stream via k32_camera_capture_tensor()
- *      (native 320 MHz box-downsample, ~1-15 ms, zero JPEG encode/decode).
- *   2. Runs 5-layer Tiny-YOLO-Fist-Int8 via tiny_yolo.h using native 320 MHz
- *      k32_conv3x3_i8 + k32_quantize_i8 host kernels (~17-18 ms, embedded
- *      weights or hot-swapped flash blob "fist-yolo-weights").
- *   3. Feeds (cx, cy, w, h, conf) into 1-Euro velocity + strum-zone crossing
- *      state machine (down-strum & up-strum with velocity gate, debounce, and
- *      re-arm hysteresis).
- *   4. Emits standard airguitar.strum events via k32_event_emit() (<1 ms to
- *      co-located airguitar-neck on esp32-d1177a -> airguitar.play -> Mac
- *      CoreAudio airguitar-synth!).
+ *   1. Captures native 48x32x3 signed int8 YCbCr directly from the persistent
+ *      25 FPS DVP CameraBoard stream via k32_camera_capture_tensor() with
+ *      90-deg default rotation (CAM_ROT=90) so physical DOWN maps to +cy in
+ *      guitar-playing posture (screen facing player, left-slot cam facing fist).
+ *   2. Runs 5-layer Tiny-YOLO-Fist-Int8 via tiny_yolo.h (native 320 MHz
+ *      k32_conv3x3_i8 + k32_quantize_i8, ~16-18 ms).
+ *   3. Instant velocity-impulse strumming (mode=impulse, default): fires on
+ *      the VERY FIRST frame of a downward (or upward) fist flick anywhere in
+ *      the active frame band [0.06, 0.94] once |v| >= min_vy AND displacement
+ *      from local turnaround >= min_disp, with zero midpoint wait and fast
+ *      reversal re-arm + 90 ms debounce. (Classic mode=zone also supported.)
+ *   4. Emits standard airguitar.strum locally on esp32-d1177a (<3 ms to
+ *      airguitar-neck -> airguitar.play -> Mac CoreAudio airguitar-synth!).
  *
  * HTTP API (port 7000):
  *   GET  / or /status       Live fps, capture_ms, infer_ms, total_ms, state, config
  *   GET  /frame.jpg         On-demand hardware JPEG via k32_camera_capture_jpeg()
  *   POST /detect            External/manual detection override
- *   POST /config            Live-tune auto_cam, cam_rot, zone_y, min_vy, etc.
- *   POST /reset             Reset 1-Euro filter & re-arm (optional emit_ctrl=1)
+ *   POST /config            Live-tune rot (0|90|180|270), axis (y|x), invert (0|1),
+ *                           mode (impulse|zone), min_vy, min_disp, debounce_ms, etc.
+ *   POST /reset             Reset filter & re-arm (optional emit_ctrl=1)
  *   POST /strum             Direct test strum trigger
  */
 #include "runtime/k32_app_abi.h"
@@ -48,23 +50,28 @@ int32_t k32_camera_capture_tensor(int8_t* out, uint32_t out_w, uint32_t out_h, u
 #define WEIGHTS_BUF_CAP        (24u * 1024u)
 #define DEFAULT_SEQ_BASE       100000u
 
-/* Real-time 20-25 FPS kinematics defaults (normalized coords 0..1, Y downward) */
+/* Snappy 25 FPS instant-impulse defaults (CAM_ROT=90 -> physical DOWN = +cy) */
+#define DEF_CAM_ROT            90u
+#define DEF_AXIS               0u      /* 0=y (cy), 1=x (cx) */
+#define DEF_INVERT             0u      /* 0=normal, 1=invert polarity */
+#define DEF_TRIGGER_MODE       1u      /* 1=impulse (instant), 0=zone */
 #define DEF_ZONE_Y             0.55f
 #define DEF_HYST_Y             0.07f
-#define DEF_MIN_VY             0.65f   /* screen heights / sec */
+#define DEF_MIN_VY             0.70f   /* screen heights / sec */
+#define DEF_MIN_DISP           0.045f  /* min stroke displacement from turnaround */
+#define DEF_REARM_DISP         0.040f  /* reversal displacement to re-arm */
 #define DEF_MIN_CONF           0.45f
-#define DEF_DEBOUNCE_MS        130u
+#define DEF_DEBOUNCE_MS        90u
 #define DEF_TRACK_TIMEOUT_MS   500u
 #define DEF_UP_STRUM           1u
-#define DEF_MIN_CUTOFF         1.80f   /* Hz */
-#define DEF_BETA               0.45f   /* speed coefficient */
-#define DEF_D_CUTOFF           2.50f   /* Hz */
+#define DEF_MIN_CUTOFF         5.50f   /* Hz (snappy, minimal phase lag) */
+#define DEF_BETA               0.90f   /* fast dynamic tracking */
+#define DEF_D_CUTOFF           4.00f   /* Hz */
 #define DEF_ZONE_X_MIN         0.00f
 #define DEF_ZONE_X_MAX         1.00f
 #define DEF_LOG_EVERY          25u
 #define DEF_AUTO_CAM           1u
 #define DEF_JPEG_Q             50u
-#define DEF_CAM_ROT            0u
 
 #define STRUM_DIR_NONE         0u
 #define STRUM_DIR_DOWN         1u
@@ -81,9 +88,15 @@ static ty_model_t g_yolo;
 static int8_t   g_img_i8[TY_IN_W * TY_IN_H * 3u];
 
 /* ---- Configuration --------------------------------------------------- */
+static uint32_t cfg_cam_rot = DEF_CAM_ROT;
+static uint8_t  cfg_axis = DEF_AXIS;             /* 0=y, 1=x */
+static uint8_t  cfg_invert = DEF_INVERT;         /* 0=normal, 1=invert */
+static uint8_t  cfg_trigger_mode = DEF_TRIGGER_MODE; /* 1=impulse, 0=zone */
 static float    cfg_zone_y = DEF_ZONE_Y;
 static float    cfg_hyst_y = DEF_HYST_Y;
 static float    cfg_min_vy = DEF_MIN_VY;
+static float    cfg_min_disp = DEF_MIN_DISP;
+static float    cfg_rearm_disp = DEF_REARM_DISP;
 static float    cfg_min_conf = DEF_MIN_CONF;
 static float    cfg_min_cutoff = DEF_MIN_CUTOFF;
 static float    cfg_beta = DEF_BETA;
@@ -96,7 +109,6 @@ static uint8_t  cfg_up_strum = DEF_UP_STRUM;
 static uint32_t cfg_log_every = DEF_LOG_EVERY;
 static uint8_t  cfg_auto_cam = DEF_AUTO_CAM;
 static uint32_t cfg_jpeg_q = DEF_JPEG_Q;
-static uint32_t cfg_cam_rot = DEF_CAM_ROT;
 
 /* ---- 1-Euro Filter state --------------------------------------------- */
 typedef struct {
@@ -107,11 +119,12 @@ typedef struct {
 
 static one_euro_t g_filt_x;
 static one_euro_t g_filt_y;
+static one_euro_t g_filt_p;  /* active strum axis */
 
-/* ---- Tracker & strum state machine ----------------------------------- */
+/* ---- Tracker & impulse/zone strum state machine ---------------------- */
 static uint8_t  g_tracked = 0u;
 static uint8_t  g_armed_down = 1u;
-static uint8_t  g_armed_up = 0u;
+static uint8_t  g_armed_up = 1u;
 
 static float    g_raw_cx = 0.0f;
 static float    g_raw_cy = 0.0f;
@@ -120,7 +133,13 @@ static float    g_raw_h = 0.0f;
 static float    g_raw_conf = 0.0f;
 static float    g_filt_cx = 0.0f;
 static float    g_filt_cy = 0.0f;
+static float    g_raw_p = 0.0f;
+static float    g_filt_p_val = 0.0f;
 static float    g_vy = 0.0f;
+static float    g_peak_min = 0.5f;   /* highest point before downward stroke */
+static float    g_peak_max = 0.5f;   /* lowest point before upward stroke */
+static float    g_stroke_low = 0.5f; /* deepest point after down-strum (for re-arm) */
+static float    g_stroke_hi = 0.5f;  /* highest point after up-strum (for re-arm) */
 static int64_t  g_last_det_t_ms = 0;
 static int64_t  g_last_det_node_ms = 0;
 
@@ -142,7 +161,7 @@ static int32_t  g_cam_rc = K32_ERR_NODEV;
 static uint32_t g_cam_w = 0u;
 static uint32_t g_cam_h = 0u;
 static int32_t  g_last_jpeg_sz = 0;
-static uint8_t  g_model_source = 0u;   /* 0=none, 1=embedded, 2=blob */
+static uint8_t  g_model_source = 0u;
 static uint32_t g_cam_frames = 0u;
 static uint32_t g_cam_errors = 0u;
 static int32_t  g_last_cap_ms = 0;
@@ -290,6 +309,33 @@ static NOINLINE int json_get_float(const char* data, uint32_t len, const char* k
     return 0;
 }
 
+static NOINLINE int json_get_str(const char* data, uint32_t len, const char* key,
+                                 const char** out_ptr, uint32_t* out_len) {
+    if (!data || !key || !out_ptr || !out_len) return 0;
+    uint32_t klen = str_len(key);
+    if (klen == 0u || len < klen + 5u) return 0;
+    for (uint32_t i = 0u; i + klen + 2u < len; i++) {
+        if (data[i] != '"') continue;
+        uint32_t j = 0u;
+        while (j < klen && data[i + 1u + j] == key[j]) j++;
+        if (j != klen || data[i + 1u + klen] != '"') continue;
+        uint32_t p = i + 2u + klen;
+        while (p < len && (data[p] == ' ' || data[p] == '\t')) p++;
+        if (p >= len || data[p] != ':') continue;
+        p++;
+        while (p < len && (data[p] == ' ' || data[p] == '\t')) p++;
+        if (p >= len || data[p] != '"') continue;
+        p++;
+        uint32_t start = p;
+        while (p < len && data[p] != '"') p++;
+        if (p >= len) return 0;
+        *out_ptr = data + start;
+        *out_len = p - start;
+        return 1;
+    }
+    return 0;
+}
+
 static NOINLINE int query_get_slice(const char* q, uint32_t qlen, const char* key,
                                     const char** out_ptr, uint32_t* out_len) {
     if (!q || qlen == 0u || !key) return 0;
@@ -327,6 +373,13 @@ static NOINLINE int param_get_i64(const char* body, uint32_t blen,
     uint32_t sl = 0u;
     if (query_get_slice(query, qlen, key, &s, &sl)) return parse_i64_slice(s, sl, out);
     return 0;
+}
+
+static NOINLINE int param_get_str(const char* body, uint32_t blen,
+                                  const char* query, uint32_t qlen,
+                                  const char* key, const char** out_ptr, uint32_t* out_len) {
+    if (blen > 0u && json_get_str(body, blen, key, out_ptr, out_len)) return 1;
+    return query_get_slice(query, qlen, key, out_ptr, out_len);
 }
 
 static NOINLINE uint32_t env_u32(const char* key, uint32_t def) {
@@ -444,11 +497,11 @@ static NOINLINE int32_t emit_cam_strum(uint8_t dir, float vy, int64_t det_t_ms,
     msg.t_atom_ms = node_ms;
 
     float speed = fabsf_local(vy);
-    uint32_t dur_ms = 40u;
+    uint32_t dur_ms = 36u;
     if (speed > 0.1f) {
-        float est = 80.0f / speed;
-        if (est < 18.0f) est = 18.0f;
-        if (est > 120.0f) est = 120.0f;
+        float est = 72.0f / speed;
+        if (est < 16.0f) est = 16.0f;
+        if (est > 110.0f) est = 110.0f;
         dur_ms = (uint32_t)(est + 0.5f);
     }
     msg.press_ms = dur_ms;
@@ -472,8 +525,8 @@ static NOINLINE int32_t emit_cam_strum(uint8_t dir, float vy, int64_t det_t_ms,
     ag_w_str(&lg, " ev=strum dir="); ag_w_str(&lg, dir_name(dir));
     ag_w_str(&lg, " seq="); ag_w_u64(&lg, msg.seq);
     ag_w_str(&lg, " src="); ag_w_str(&lg, src);
-    ag_w_str(&lg, " cx="); w_f3(&lg, g_raw_cx);
-    ag_w_str(&lg, " cy="); w_f3(&lg, g_raw_cy);
+    ag_w_str(&lg, " rot="); ag_w_u64(&lg, cfg_cam_rot);
+    ag_w_str(&lg, " p="); w_f3(&lg, g_raw_p);
     ag_w_str(&lg, " conf="); w_f2(&lg, g_raw_conf);
     ag_w_str(&lg, " vy="); w_f3(&lg, vy);
     ag_w_str(&lg, " cap_ms="); ag_w_i64(&lg, g_last_cap_ms);
@@ -487,14 +540,19 @@ static NOINLINE int32_t emit_cam_strum(uint8_t dir, float vy, int64_t det_t_ms,
 static NOINLINE void reset_tracker(void) {
     one_euro_reset(&g_filt_x);
     one_euro_reset(&g_filt_y);
+    one_euro_reset(&g_filt_p);
     g_tracked = 0u;
     g_armed_down = 1u;
-    g_armed_up = 0u;
+    g_armed_up = 1u;
     g_vy = 0.0f;
+    g_peak_min = 0.5f;
+    g_peak_max = 0.5f;
+    g_stroke_low = 0.5f;
+    g_stroke_hi = 0.5f;
     g_last_strum_t_ms = -100000;
 }
 
-/* ---- Core fist kinematics update ------------------------------------- */
+/* ---- Core fist kinematics update (instant impulse + zone modes) ------ */
 
 typedef struct {
     uint8_t  tracked;
@@ -516,7 +574,7 @@ static NOINLINE detect_result_t process_detection(float cx, float cy, float w, f
     res.strum_dir = STRUM_DIR_NONE;
     res.strum_seq = 0u;
     res.emit_rc = 0;
-    res.cy_filt = g_filt_cy;
+    res.cy_filt = g_filt_p_val;
     res.vy = 0.0f;
 
     g_detect_count++;
@@ -536,32 +594,37 @@ static NOINLINE detect_result_t process_detection(float cx, float cy, float w, f
 
     if (cx < cfg_zone_x_min || cx > cfg_zone_x_max) return res;
 
+    /* Select active strum axis & optional polarity inversion */
+    float p = cfg_axis ? cx : cy;
+    if (cfg_invert) p = 1.0f - p;
+
     int64_t dt_ms = g_tracked ? (det_t_ms - g_last_det_t_ms) : 0;
     if (!g_tracked || dt_ms <= 0 || dt_ms > (int64_t)cfg_track_timeout_ms) {
         one_euro_reset(&g_filt_x);
         one_euro_reset(&g_filt_y);
+        one_euro_reset(&g_filt_p);
         g_tracked = 0u;
     }
 
     float dt_s = (dt_ms > 0) ? ((float)dt_ms * 0.001f) : (1.0f / 25.0f);
     dt_s = clampf_local(dt_s, 0.005f, 0.500f);
 
-    float prev_cy = g_filt_cy;
+    float prev_p_filt = g_filt_p_val;
+    float prev_p_raw = g_raw_p;
     uint8_t was_tracked = g_tracked;
 
-    float vx_unused = 0.0f;
-    float vy_filt = 0.0f;
+    float vx_unused = 0.0f, vy_unused = 0.0f, vp_filt = 0.0f;
     float fx = one_euro_update(&g_filt_x, cx, dt_s, cfg_min_cutoff, cfg_beta, cfg_d_cutoff, &vx_unused);
-    float fy = one_euro_update(&g_filt_y, cy, dt_s, cfg_min_cutoff, cfg_beta, cfg_d_cutoff, &vy_filt);
+    float fy = one_euro_update(&g_filt_y, cy, dt_s, cfg_min_cutoff, cfg_beta, cfg_d_cutoff, &vy_unused);
+    float fp = one_euro_update(&g_filt_p, p,  dt_s, cfg_min_cutoff, cfg_beta, cfg_d_cutoff, &vp_filt);
 
-    float vy_inst = was_tracked ? ((cy - g_raw_cy) / dt_s) : 0.0f;
-    float vy_eff = vy_filt;
-    if (was_tracked && fabsf_local(vy_inst) > fabsf_local(vy_filt) &&
-        ((vy_inst > 0.0f && vy_filt >= 0.0f) || (vy_inst < 0.0f && vy_filt <= 0.0f))) {
-        vy_eff = 0.5f * vy_filt + 0.5f * vy_inst;
+    /* Instant 1-frame raw velocity for frame-1 strum onset with zero filter lag */
+    float vp_raw = was_tracked ? ((p - prev_p_raw) / dt_s) : 0.0f;
+    float vp_eff = vp_raw;
+    if (was_tracked && fabsf_local(vp_filt) > fabsf_local(vp_raw) &&
+        ((vp_filt > 0.0f && vp_raw >= 0.0f) || (vp_filt < 0.0f && vp_raw <= 0.0f))) {
+        vp_eff = vp_filt;
     }
-
-    float prev_raw_cy = g_raw_cy;
 
     g_raw_cx = cx;
     g_raw_cy = cy;
@@ -570,44 +633,103 @@ static NOINLINE detect_result_t process_detection(float cx, float cy, float w, f
     g_raw_conf = conf;
     g_filt_cx = fx;
     g_filt_cy = fy;
-    g_vy = vy_eff;
+    g_raw_p = p;
+    g_filt_p_val = fp;
+    g_vy = vp_eff;
     g_last_det_t_ms = det_t_ms;
     g_last_det_node_ms = node_ms;
     g_tracked = 1u;
     g_valid_detect_count++;
 
-    float upper_arm = cfg_zone_y - cfg_hyst_y;
-    float lower_arm = cfg_zone_y + cfg_hyst_y;
-
     if (!was_tracked) {
-        g_armed_down = (fy < cfg_zone_y) ? 1u : 0u;
-        g_armed_up   = (fy > cfg_zone_y) ? 1u : 0u;
+        g_peak_min = p;
+        g_peak_max = p;
+        g_stroke_low = p;
+        g_stroke_hi = p;
+        if (cfg_trigger_mode == 1u) {
+            g_armed_down = 1u;
+            g_armed_up = 1u;
+        } else {
+            g_armed_down = (fp < cfg_zone_y) ? 1u : 0u;
+            g_armed_up   = (fp > cfg_zone_y) ? 1u : 0u;
+        }
     } else {
-        if (fy <= upper_arm) g_armed_down = 1u;
-        if (fy >= lower_arm) g_armed_up = 1u;
-
         int64_t since_strum = det_t_ms - g_last_strum_t_ms;
         int debounced_ok = (det_t_ms < g_last_strum_t_ms || since_strum >= (int64_t)cfg_debounce_ms) ? 1 : 0;
 
-        int crossed_down = ((prev_cy < cfg_zone_y && fy >= cfg_zone_y) ||
-                            (prev_raw_cy < cfg_zone_y && cy >= cfg_zone_y));
-        int crossed_up   = ((prev_cy > cfg_zone_y && fy <= cfg_zone_y) ||
-                            (prev_raw_cy > cfg_zone_y && cy <= cfg_zone_y));
+        if (cfg_trigger_mode == 1u) {
+            /* ---- Mode 1: Instant Velocity-Impulse Trigger (zero midpoint lag) ---- */
+            if (p < g_peak_min) g_peak_min = p;
+            if (p > g_peak_max) g_peak_max = p;
 
-        if (debounced_ok && g_armed_down && crossed_down && vy_eff >= cfg_min_vy) {
-            g_armed_down = 0u;
-            g_armed_up = 1u;
-            res.emit_rc = emit_cam_strum(STRUM_DIR_DOWN, vy_eff, det_t_ms, node_ms, src_tag);
-            res.strum_fired = 1u;
-            res.strum_dir = STRUM_DIR_DOWN;
-            res.strum_seq = g_last_strum_seq;
-        } else if (debounced_ok && cfg_up_strum && g_armed_up && crossed_up && vy_eff <= -cfg_min_vy) {
-            g_armed_up = 0u;
-            g_armed_down = 1u;
-            res.emit_rc = emit_cam_strum(STRUM_DIR_UP, vy_eff, det_t_ms, node_ms, src_tag);
-            res.strum_fired = 1u;
-            res.strum_dir = STRUM_DIR_UP;
-            res.strum_seq = g_last_strum_seq;
+            /* Track stroke extremes and re-arm on small reversal or pause */
+            if (!g_armed_down) {
+                if (p > g_stroke_low) g_stroke_low = p;
+                if ((g_stroke_low - p) >= cfg_rearm_disp) {
+                    g_armed_down = 1u;
+                    g_peak_min = p;
+                }
+            }
+            if (!g_armed_up) {
+                if (p < g_stroke_hi) g_stroke_hi = p;
+                if ((p - g_stroke_hi) >= cfg_rearm_disp) {
+                    g_armed_up = 1u;
+                    g_peak_max = p;
+                }
+            }
+
+            int in_band = (p >= 0.06f && p <= 0.94f) ? 1 : 0;
+            float down_disp = p - g_peak_min;
+            float up_disp   = g_peak_max - p;
+
+            if (debounced_ok && in_band && g_armed_down &&
+                vp_eff >= cfg_min_vy && down_disp >= cfg_min_disp) {
+                g_armed_down = 0u;
+                g_armed_up = 1u;
+                g_stroke_low = p;
+                g_peak_max = p;
+                res.emit_rc = emit_cam_strum(STRUM_DIR_DOWN, vp_eff, det_t_ms, node_ms, src_tag);
+                res.strum_fired = 1u;
+                res.strum_dir = STRUM_DIR_DOWN;
+                res.strum_seq = g_last_strum_seq;
+            } else if (debounced_ok && in_band && cfg_up_strum && g_armed_up &&
+                       vp_eff <= -cfg_min_vy && up_disp >= cfg_min_disp) {
+                g_armed_up = 0u;
+                g_armed_down = 1u;
+                g_stroke_hi = p;
+                g_peak_min = p;
+                res.emit_rc = emit_cam_strum(STRUM_DIR_UP, vp_eff, det_t_ms, node_ms, src_tag);
+                res.strum_fired = 1u;
+                res.strum_dir = STRUM_DIR_UP;
+                res.strum_seq = g_last_strum_seq;
+            }
+        } else {
+            /* ---- Mode 0: Classic Zone Crossing ---- */
+            float upper_arm = cfg_zone_y - cfg_hyst_y;
+            float lower_arm = cfg_zone_y + cfg_hyst_y;
+            if (fp <= upper_arm) g_armed_down = 1u;
+            if (fp >= lower_arm) g_armed_up = 1u;
+
+            int crossed_down = ((prev_p_filt < cfg_zone_y && fp >= cfg_zone_y) ||
+                                (prev_p_raw < cfg_zone_y && p >= cfg_zone_y));
+            int crossed_up   = ((prev_p_filt > cfg_zone_y && fp <= cfg_zone_y) ||
+                                (prev_p_raw > cfg_zone_y && p <= cfg_zone_y));
+
+            if (debounced_ok && g_armed_down && crossed_down && vp_eff >= cfg_min_vy) {
+                g_armed_down = 0u;
+                g_armed_up = 1u;
+                res.emit_rc = emit_cam_strum(STRUM_DIR_DOWN, vp_eff, det_t_ms, node_ms, src_tag);
+                res.strum_fired = 1u;
+                res.strum_dir = STRUM_DIR_DOWN;
+                res.strum_seq = g_last_strum_seq;
+            } else if (debounced_ok && cfg_up_strum && g_armed_up && crossed_up && vp_eff <= -cfg_min_vy) {
+                g_armed_up = 0u;
+                g_armed_down = 1u;
+                res.emit_rc = emit_cam_strum(STRUM_DIR_UP, vp_eff, det_t_ms, node_ms, src_tag);
+                res.strum_fired = 1u;
+                res.strum_dir = STRUM_DIR_UP;
+                res.strum_seq = g_last_strum_seq;
+            }
         }
     }
 
@@ -619,8 +741,9 @@ static NOINLINE detect_result_t process_detection(float cx, float cy, float w, f
         ag_w_str(&lg, " n="); ag_w_u64(&lg, g_valid_detect_count);
         ag_w_str(&lg, " cx="); w_f3(&lg, cx);
         ag_w_str(&lg, " cy="); w_f3(&lg, cy);
+        ag_w_str(&lg, " p="); w_f3(&lg, p);
         ag_w_str(&lg, " conf="); w_f2(&lg, conf);
-        ag_w_str(&lg, " vy="); w_f3(&lg, vy_eff);
+        ag_w_str(&lg, " vy="); w_f3(&lg, vp_eff);
         ag_w_str(&lg, " armed=");
         ag_w_ch(&lg, g_armed_down ? 'D' : '-');
         ag_w_ch(&lg, g_armed_up ? 'U' : '-');
@@ -628,8 +751,8 @@ static NOINLINE detect_result_t process_detection(float cx, float cy, float w, f
     }
 
     res.tracked = 1u;
-    res.cy_filt = fy;
-    res.vy = vy_eff;
+    res.cy_filt = fp;
+    res.vy = vp_eff;
     return res;
 }
 
@@ -679,6 +802,7 @@ static NOINLINE int32_t run_ondevice_frame(int64_t now_ms) {
         ag_w_init(&lg, g_log_buf, sizeof(g_log_buf));
         ag_w_str(&lg, "airguitar-cam-strum: t_ms="); ag_w_i64(&lg, now_ms);
         ag_w_str(&lg, " ev=frame n="); ag_w_u64(&lg, g_cam_frames);
+        ag_w_str(&lg, " rot="); ag_w_u64(&lg, cfg_cam_rot);
         ag_w_str(&lg, " cap_ms="); ag_w_i64(&lg, g_last_cap_ms);
         ag_w_str(&lg, " inf_ms="); ag_w_i64(&lg, g_last_inf_ms);
         ag_w_str(&lg, " tot_ms="); ag_w_i64(&lg, g_last_tot_ms);
@@ -703,9 +827,18 @@ K32_EXPORT("k32_init") int32_t k32_init(void) {
     uint32_t jitter = (k32_random() & 0x3FFu) * 16u;
     g_seq = seq_base + jitter;
 
+    cfg_cam_rot = env_u32("CAM_ROT", DEF_CAM_ROT);
+    if (cfg_cam_rot != 0u && cfg_cam_rot != 90u && cfg_cam_rot != 180u && cfg_cam_rot != 270u) {
+        cfg_cam_rot = DEF_CAM_ROT;
+    }
+    cfg_axis = (uint8_t)(env_u32("AXIS", DEF_AXIS) ? 1u : 0u);
+    cfg_invert = (uint8_t)(env_u32("INVERT", DEF_INVERT) ? 1u : 0u);
+    cfg_trigger_mode = (uint8_t)(env_u32("TRIGGER_MODE", DEF_TRIGGER_MODE) ? 1u : 0u);
     cfg_zone_y = clampf_local(env_float("ZONE_Y", DEF_ZONE_Y), 0.10f, 0.90f);
     cfg_hyst_y = clampf_local(env_float("HYST_Y", DEF_HYST_Y), 0.01f, 0.30f);
     cfg_min_vy = clampf_local(env_float("MIN_VY", DEF_MIN_VY), 0.05f, 10.0f);
+    cfg_min_disp = clampf_local(env_float("MIN_DISP", DEF_MIN_DISP), 0.01f, 0.40f);
+    cfg_rearm_disp = clampf_local(env_float("REARM_DISP", DEF_REARM_DISP), 0.01f, 0.40f);
     cfg_min_conf = clampf_local(env_float("MIN_CONF", DEF_MIN_CONF), 0.05f, 0.99f);
     cfg_debounce_ms = env_u32("DEBOUNCE_MS", DEF_DEBOUNCE_MS);
     cfg_track_timeout_ms = env_u32("TRACK_TIMEOUT_MS", DEF_TRACK_TIMEOUT_MS);
@@ -715,7 +848,6 @@ K32_EXPORT("k32_init") int32_t k32_init(void) {
     cfg_jpeg_q = env_u32("JPEG_Q", DEF_JPEG_Q);
     if (cfg_jpeg_q < 10u) cfg_jpeg_q = 10u;
     if (cfg_jpeg_q > 90u) cfg_jpeg_q = 90u;
-    cfg_cam_rot = env_u32("CAM_ROT", DEF_CAM_ROT);
 
     reset_tracker();
     load_fist_model();
@@ -732,12 +864,14 @@ K32_EXPORT("k32_init") int32_t k32_init(void) {
     ag_writer_t lg;
     ag_w_init(&lg, g_log_buf, sizeof(g_log_buf));
     ag_w_str(&lg, "airguitar-cam-strum: t_ms="); ag_w_i64(&lg, now_ms);
-    ag_w_str(&lg, " ev=init mode=tensor seq="); ag_w_u64(&lg, g_seq);
-    ag_w_str(&lg, " model="); ag_w_str(&lg, model_src_name(g_model_source));
-    ag_w_str(&lg, " cam_rc="); ag_w_i64(&lg, g_cam_rc);
-    ag_w_str(&lg, " auto_cam="); ag_w_u64(&lg, cfg_auto_cam);
-    ag_w_str(&lg, " zone_y="); w_f2(&lg, cfg_zone_y);
+    ag_w_str(&lg, " ev=init mode="); ag_w_str(&lg, cfg_trigger_mode ? "impulse" : "zone");
+    ag_w_str(&lg, " rot="); ag_w_u64(&lg, cfg_cam_rot);
+    ag_w_str(&lg, " axis="); ag_w_str(&lg, cfg_axis ? "x" : "y");
+    ag_w_str(&lg, " inv="); ag_w_u64(&lg, cfg_invert);
     ag_w_str(&lg, " min_vy="); w_f2(&lg, cfg_min_vy);
+    ag_w_str(&lg, " min_disp="); w_f3(&lg, cfg_min_disp);
+    ag_w_str(&lg, " deb="); ag_w_u64(&lg, cfg_debounce_ms);
+    ag_w_str(&lg, " cam_rc="); ag_w_i64(&lg, g_cam_rc);
     k32_log(g_log_buf, lg.len);
     return 0;
 }
@@ -748,7 +882,6 @@ K32_EXPORT("k32_tick") int32_t k32_tick(uint32_t uptime_ms) {
 
     if (cfg_auto_cam && g_cam_rc == 0 && g_yolo.loaded) {
         (void)run_ondevice_frame(now_ms);
-        /* Return 1 to schedule next frame immediately at full sensor rate (~25 FPS) */
         return 1;
     }
     if (g_tracked && (now_ms - g_last_det_node_ms) > (int64_t)cfg_track_timeout_ms) {
@@ -762,10 +895,16 @@ K32_EXPORT("k32_tick") int32_t k32_tick(uint32_t uptime_ms) {
 static NOINLINE void write_config_json(ag_writer_t* w) {
     ag_w_str(w, "{\"auto_cam\":"); ag_w_u64(w, cfg_auto_cam);
     ag_w_str(w, ",\"jpeg_q\":"); ag_w_u64(w, cfg_jpeg_q);
+    ag_w_str(w, ",\"rot\":"); ag_w_u64(w, cfg_cam_rot);
     ag_w_str(w, ",\"cam_rot\":"); ag_w_u64(w, cfg_cam_rot);
-    ag_w_str(w, ",\"zone_y\":"); w_f3(w, cfg_zone_y);
+    ag_w_str(w, ",\"axis\":\""); ag_w_str(w, cfg_axis ? "x" : "y");
+    ag_w_str(w, "\",\"invert\":"); ag_w_u64(w, cfg_invert);
+    ag_w_str(w, ",\"trigger_mode\":\""); ag_w_str(w, cfg_trigger_mode ? "impulse" : "zone");
+    ag_w_str(w, "\",\"zone_y\":"); w_f3(w, cfg_zone_y);
     ag_w_str(w, ",\"hyst_y\":"); w_f3(w, cfg_hyst_y);
     ag_w_str(w, ",\"min_vy\":"); w_f3(w, cfg_min_vy);
+    ag_w_str(w, ",\"min_disp\":"); w_f3(w, cfg_min_disp);
+    ag_w_str(w, ",\"rearm_disp\":"); w_f3(w, cfg_rearm_disp);
     ag_w_str(w, ",\"min_conf\":"); w_f3(w, cfg_min_conf);
     ag_w_str(w, ",\"debounce_ms\":"); ag_w_u64(w, cfg_debounce_ms);
     ag_w_str(w, ",\"track_timeout_ms\":"); ag_w_u64(w, cfg_track_timeout_ms);
@@ -773,15 +912,14 @@ static NOINLINE void write_config_json(ag_writer_t* w) {
     ag_w_str(w, ",\"min_cutoff\":"); w_f3(w, cfg_min_cutoff);
     ag_w_str(w, ",\"beta\":"); w_f3(w, cfg_beta);
     ag_w_str(w, ",\"d_cutoff\":"); w_f3(w, cfg_d_cutoff);
-    ag_w_str(w, ",\"zone_x_min\":"); w_f3(w, cfg_zone_x_min);
-    ag_w_str(w, ",\"zone_x_max\":"); w_f3(w, cfg_zone_x_max);
     ag_w_str(w, ",\"log_every\":"); ag_w_u64(w, cfg_log_every);
     ag_w_ch(w, '}');
 }
 
 static NOINLINE void write_status_json(ag_writer_t* w, int64_t now_ms) {
     ag_w_str(w, "{\"ok\":true,\"pod\":\"airguitar-cam-strum\",\"mode\":\"tensor\"");
-    ag_w_str(w, ",\"t_ms\":"); ag_w_i64(w, now_ms);
+    ag_w_str(w, ",\"trigger_mode\":\""); ag_w_str(w, cfg_trigger_mode ? "impulse" : "zone");
+    ag_w_str(w, "\",\"t_ms\":"); ag_w_i64(w, now_ms);
     ag_w_str(w, ",\"model_loaded\":"); ag_w_str(w, g_yolo.loaded ? "true" : "false");
     ag_w_str(w, ",\"model_source\":\""); ag_w_str(w, model_src_name(g_model_source));
     ag_w_str(w, "\",\"fps\":"); w_f2(w, g_fps_ema);
@@ -794,6 +932,7 @@ static NOINLINE void write_status_json(ag_writer_t* w, int64_t now_ms) {
     ag_w_str(w, ",\"last_conf\":"); w_f3(w, g_last_yolo_conf);
     ag_w_str(w, ",\"cx\":"); w_f3(w, g_raw_cx);
     ag_w_str(w, ",\"cy\":"); w_f3(w, g_raw_cy);
+    ag_w_str(w, ",\"p\":"); w_f3(w, g_raw_p);
     ag_w_str(w, ",\"vy\":"); w_f3(w, g_vy);
     ag_w_str(w, ",\"strum_count\":"); ag_w_u64(w, g_strum_count);
     ag_w_str(w, ",\"tracked\":"); ag_w_str(w, g_tracked ? "true" : "false");
@@ -815,14 +954,6 @@ static NOINLINE void write_status_json(ag_writer_t* w, int64_t now_ms) {
     ag_w_str(w, ",\"w\":"); w_f3(w, g_last_yolo_w);
     ag_w_str(w, ",\"h\":"); w_f3(w, g_last_yolo_h);
     ag_w_str(w, ",\"conf\":"); w_f3(w, g_last_yolo_conf);
-    ag_w_str(w, "},\"fist\":{\"cx\":"); w_f3(w, g_raw_cx);
-    ag_w_str(w, ",\"cy\":"); w_f3(w, g_raw_cy);
-    ag_w_str(w, ",\"w\":"); w_f3(w, g_raw_w);
-    ag_w_str(w, ",\"h\":"); w_f3(w, g_raw_h);
-    ag_w_str(w, ",\"conf\":"); w_f3(w, g_raw_conf);
-    ag_w_str(w, ",\"cx_filt\":"); w_f3(w, g_filt_cx);
-    ag_w_str(w, ",\"cy_filt\":"); w_f3(w, g_filt_cy);
-    ag_w_str(w, ",\"vy\":"); w_f3(w, g_vy);
     ag_w_str(w, "},\"camera\":{\"local_ok\":"); ag_w_str(w, g_cam_rc == 0 ? "true" : "false");
     ag_w_str(w, ",\"rc\":"); ag_w_i64(w, g_cam_rc);
     ag_w_str(w, ",\"w\":"); ag_w_u64(w, g_cam_w);
@@ -877,7 +1008,6 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
     int is_get  = mem_eq(method, mlen, "GET");
     int is_post = mem_eq(method, mlen, "POST");
 
-    /* On-demand JPEG snapshot via persistent camera stream */
     if (is_get && (mem_eq(path, plen, "/frame.jpg") || mem_eq(path, plen, "/snapshot.jpg"))) {
         int64_t qv = (int64_t)cfg_jpeg_q;
         (void)param_get_i64(0, 0u, query, qlen, "quality", &qv);
@@ -920,7 +1050,7 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
         int64_t present = 1;
 
         int has_cy = param_get_float(body, blen, query, qlen, "cy", &cy);
-        (void)param_get_float(body, blen, query, qlen, "cx", &cx);
+        int has_cx = param_get_float(body, blen, query, qlen, "cx", &cx);
         (void)param_get_float(body, blen, query, qlen, "w", &bw);
         (void)param_get_float(body, blen, query, qlen, "h", &bh);
         (void)param_get_float(body, blen, query, qlen, "conf", &conf);
@@ -929,9 +1059,9 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
         }
         (void)param_get_i64(body, blen, query, qlen, "present", &present);
 
-        if (present && !has_cy) {
+        if (present && !has_cy && !has_cx) {
             status = 400;
-            ag_w_str(&w, "{\"ok\":false,\"error\":\"missing cy\"}");
+            ag_w_str(&w, "{\"ok\":false,\"error\":\"missing cy/cx\"}");
         } else {
             detect_result_t r = process_detection(cx, cy, bw, bh, conf, det_t_ms, present != 0, now_ms, "http_detect");
             ag_w_str(&w, "{\"ok\":true,\"tracked\":"); ag_w_str(&w, r.tracked ? "true" : "false");
@@ -939,10 +1069,9 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
             ag_w_str(&w, ",\"dir\":\""); ag_w_str(&w, dir_name(r.strum_dir));
             ag_w_str(&w, "\",\"seq\":"); ag_w_u64(&w, r.strum_seq);
             ag_w_str(&w, ",\"emit_rc\":"); ag_w_i64(&w, r.emit_rc);
-            ag_w_str(&w, ",\"cy_raw\":"); w_f3(&w, cy);
+            ag_w_str(&w, ",\"p_raw\":"); w_f3(&w, g_raw_p);
             ag_w_str(&w, ",\"cy_filt\":"); w_f3(&w, r.cy_filt);
             ag_w_str(&w, ",\"vy\":"); w_f3(&w, r.vy);
-            ag_w_str(&w, ",\"zone_y\":"); w_f3(&w, cfg_zone_y);
             ag_w_str(&w, ",\"armed_down\":"); ag_w_str(&w, g_armed_down ? "true" : "false");
             ag_w_str(&w, ",\"armed_up\":"); ag_w_str(&w, g_armed_up ? "true" : "false");
             ag_w_str(&w, ",\"strums\":"); ag_w_u64(&w, g_strum_count);
@@ -951,14 +1080,41 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
     } else if (is_post && mem_eq(path, plen, "/config")) {
         float fv = 0.0f;
         int64_t iv = 0;
+        const char* sv = 0;
+        uint32_t sl = 0u;
+        int reset_needed = 0;
+
         if (param_get_i64(body, blen, query, qlen, "auto_cam", &iv)) cfg_auto_cam = iv ? 1u : 0u;
         if (param_get_i64(body, blen, query, qlen, "jpeg_q", &iv) && iv >= 10 && iv <= 90) cfg_jpeg_q = (uint32_t)iv;
-        if (param_get_i64(body, blen, query, qlen, "cam_rot", &iv)) {
-            if (iv == 0 || iv == 90 || iv == 180 || iv == 270) cfg_cam_rot = (uint32_t)iv;
+        if (param_get_i64(body, blen, query, qlen, "rot", &iv) ||
+            param_get_i64(body, blen, query, qlen, "cam_rot", &iv)) {
+            if (iv == 0 || iv == 90 || iv == 180 || iv == 270) {
+                cfg_cam_rot = (uint32_t)iv;
+                reset_needed = 1;
+            }
+        }
+        if (param_get_str(body, blen, query, qlen, "axis", &sv, &sl)) {
+            if (mem_eq(sv, sl, "x") || mem_eq(sv, sl, "1")) { cfg_axis = 1u; reset_needed = 1; }
+            else if (mem_eq(sv, sl, "y") || mem_eq(sv, sl, "0")) { cfg_axis = 0u; reset_needed = 1; }
+        } else if (param_get_i64(body, blen, query, qlen, "axis", &iv)) {
+            cfg_axis = iv ? 1u : 0u; reset_needed = 1;
+        }
+        if (param_get_i64(body, blen, query, qlen, "invert", &iv)) {
+            cfg_invert = iv ? 1u : 0u; reset_needed = 1;
+        }
+        if (param_get_str(body, blen, query, qlen, "mode", &sv, &sl) ||
+            param_get_str(body, blen, query, qlen, "trigger_mode", &sv, &sl)) {
+            if (mem_eq(sv, sl, "impulse") || mem_eq(sv, sl, "1")) { cfg_trigger_mode = 1u; reset_needed = 1; }
+            else if (mem_eq(sv, sl, "zone") || mem_eq(sv, sl, "0")) { cfg_trigger_mode = 0u; reset_needed = 1; }
+        } else if (param_get_i64(body, blen, query, qlen, "mode", &iv) ||
+                   param_get_i64(body, blen, query, qlen, "trigger_mode", &iv)) {
+            cfg_trigger_mode = iv ? 1u : 0u; reset_needed = 1;
         }
         if (param_get_float(body, blen, query, qlen, "zone_y", &fv)) cfg_zone_y = clampf_local(fv, 0.10f, 0.90f);
         if (param_get_float(body, blen, query, qlen, "hyst_y", &fv)) cfg_hyst_y = clampf_local(fv, 0.01f, 0.30f);
         if (param_get_float(body, blen, query, qlen, "min_vy", &fv)) cfg_min_vy = clampf_local(fv, 0.05f, 10.0f);
+        if (param_get_float(body, blen, query, qlen, "min_disp", &fv)) cfg_min_disp = clampf_local(fv, 0.01f, 0.40f);
+        if (param_get_float(body, blen, query, qlen, "rearm_disp", &fv)) cfg_rearm_disp = clampf_local(fv, 0.01f, 0.40f);
         if (param_get_float(body, blen, query, qlen, "min_conf", &fv)) cfg_min_conf = clampf_local(fv, 0.05f, 0.99f);
         if (param_get_float(body, blen, query, qlen, "min_cutoff", &fv)) cfg_min_cutoff = clampf_local(fv, 0.10f, 30.0f);
         if (param_get_float(body, blen, query, qlen, "beta", &fv)) cfg_beta = clampf_local(fv, 0.0f, 10.0f);
@@ -970,6 +1126,7 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
         if (param_get_i64(body, blen, query, qlen, "up_strum", &iv)) cfg_up_strum = iv ? 1u : 0u;
         if (param_get_i64(body, blen, query, qlen, "log_every", &iv) && iv >= 0 && iv <= 1000) cfg_log_every = (uint32_t)iv;
         if (param_get_i64(body, blen, query, qlen, "reload_model", &iv) && iv) load_fist_model();
+        if (reset_needed) reset_tracker();
 
         ag_w_str(&w, "{\"ok\":true,\"model_source\":\""); ag_w_str(&w, model_src_name(g_model_source));
         ag_w_str(&w, "\",\"config\":");
