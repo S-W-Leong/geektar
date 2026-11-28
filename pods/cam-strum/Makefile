@@ -9,7 +9,7 @@ LDFLAGS = $(if $(findstring rust-lld,$(WASM_LD)),-flavor wasm) --no-entry --allo
 
 all: $(OUT)
 
-build/cam_strum.o: cam_strum.c jpeg_dc.h tiny_yolo.h fist_yolo_weights.h ../common/airguitar_proto.h $(KUBE32_ROOT)/include/runtime/k32_app_abi.h
+build/cam_strum.o: cam_strum.c tiny_yolo.h fist_yolo_weights.h ../common/airguitar_proto.h $(KUBE32_ROOT)/include/runtime/k32_app_abi.h
 	@mkdir -p build
 	$(CLANG) $(CFLAGS) -c cam_strum.c -o $@
 

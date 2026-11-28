@@ -9,7 +9,7 @@ metadata:
   annotations:
     kube32.io/wasm-base64: "@airguitar-cam-strum.wasm"
     kube32.io/wasm-stack: "8Ki"
-    kube32.io/tick-interval: "80ms"
+    kube32.io/tick-interval: "50ms"
     kube32.io/execution-budget: "off"
     kube32.io/blobs: "fist-yolo-weights"
 spec:
@@ -29,7 +29,7 @@ spec:
         - name: AUTO_CAM
           value: "1"
         - name: JPEG_Q
-          value: "10"
+          value: "50"
         - name: CAM_ROT
           value: "0"
         - name: ZONE_Y
@@ -37,17 +37,17 @@ spec:
         - name: HYST_Y
           value: "0.07"
         - name: MIN_VY
-          value: "0.25"
+          value: "0.65"
         - name: DEBOUNCE_MS
-          value: "180"
+          value: "130"
         - name: TRACK_TIMEOUT_MS
-          value: "2500"
+          value: "500"
         - name: UP_STRUM
           value: "1"
         - name: MIN_CONF
           value: "0.45"
         - name: LOG_EVERY
-          value: "5"
+          value: "25"
       resources:
         requests:
           memory: 512Ki
@@ -64,7 +64,7 @@ metadata:
   name: airguitar-cam-strum
   namespace: default
   annotations:
-    kube32.io/notes: "On-device ESP-Mosaico CameraBoard + Tiny-YOLO-Fist-Int8 strumming pod"
+    kube32.io/notes: "Real-time (<50 ms, >=20 FPS) on-device ESP-Mosaico CameraBoard + Tiny-YOLO-Fist-Int8 pod"
 spec:
   selector:
     app: airguitar

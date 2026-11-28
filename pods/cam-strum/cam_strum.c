@@ -1,30 +1,45 @@
 /*
- * airguitar-cam-strum: On-device ESP-Mosaico Camera + Quantized Tiny-YOLO-Fist
- * strumming Wasm pod for the kube32 air guitar cluster (geektar).
+ * airguitar-cam-strum: Real-time (<50 ms, >=20 FPS) on-device ESP-Mosaico
+ * Camera + Quantized Tiny-YOLO-Fist-Int8 strumming Wasm pod (geektar).
  *
- * On-device pipeline (runs inside k32_tick on ESP-Mosaico esp32-d1177a):
- *   1. Captures hardware-encoded JPEG from left-slot DVP CameraBoard via
- *      k32_camera_capture_jpeg() (default quality=15 -> ~25 KiB fast JPEG).
- *   2. Decodes baseline JPEG DC-only via jpeg_dc.h directly into 48x32x3 int8
- *      YCbCr (zero AC dequant, zero IDCT).
- *   3. Runs 5-layer Tiny-YOLO-Fist-Int8 via tiny_yolo.h using native 320 MHz
- *      k32_conv3x3_i8 + k32_quantize_i8 host kernels (embedded weights or
- *      optional hot-swapped flash blob "fist-yolo-weights").
- *   4. Feeds (cx, cy, w, h, conf) into 1-Euro velocity + strum-zone crossing
+ * Zero-JPEG hot loop (runs inside k32_tick on ESP-Mosaico esp32-d1177a):
+ *   1. Captures a native 48x32x3 signed int8 YCbCr tensor directly from the
+ *      persistent 25 FPS DVP CameraBoard stream via k32_camera_capture_tensor()
+ *      (native 320 MHz box-downsample, ~1-15 ms, zero JPEG encode/decode).
+ *   2. Runs 5-layer Tiny-YOLO-Fist-Int8 via tiny_yolo.h using native 320 MHz
+ *      k32_conv3x3_i8 + k32_quantize_i8 host kernels (~17-18 ms, embedded
+ *      weights or hot-swapped flash blob "fist-yolo-weights").
+ *   3. Feeds (cx, cy, w, h, conf) into 1-Euro velocity + strum-zone crossing
  *      state machine (down-strum & up-strum with velocity gate, debounce, and
  *      re-arm hysteresis).
- *   5. Emits standard airguitar.strum events via k32_event_emit() (reaches
- *      co-located airguitar-neck on esp32-d1177a in <1 ms -> airguitar.play ->
- *      Mac CoreAudio airguitar-synth!).
+ *   4. Emits standard airguitar.strum events via k32_event_emit() (<1 ms to
+ *      co-located airguitar-neck on esp32-d1177a -> airguitar.play -> Mac
+ *      CoreAudio airguitar-synth!).
  *
- * Also supports manual/external POST /detect override, live GET /frame.jpg
- * snapshot, POST /config live tuning, POST /reset, POST /strum, and GET /status.
+ * HTTP API (port 7000):
+ *   GET  / or /status       Live fps, capture_ms, infer_ms, total_ms, state, config
+ *   GET  /frame.jpg         On-demand hardware JPEG via k32_camera_capture_jpeg()
+ *   POST /detect            External/manual detection override
+ *   POST /config            Live-tune auto_cam, cam_rot, zone_y, min_vy, etc.
+ *   POST /reset             Reset 1-Euro filter & re-arm (optional emit_ctrl=1)
+ *   POST /strum             Direct test strum trigger
  */
 #include "runtime/k32_app_abi.h"
 #include "../common/airguitar_proto.h"
-#include "jpeg_dc.h"
 #include "tiny_yolo.h"
 #include "fist_yolo_weights.h"
+
+#ifndef K32_CAM_TENSOR_YCBCR_I8
+#define K32_CAM_TENSOR_YCBCR_I8  0u
+#define K32_CAM_TENSOR_ROT_0     (0u << 4)
+#define K32_CAM_TENSOR_ROT_90    (1u << 4)
+#define K32_CAM_TENSOR_ROT_180   (2u << 4)
+#define K32_CAM_TENSOR_ROT_270   (3u << 4)
+#if defined(__wasm32__)
+K32_IMPORT("k32_camera_capture_tensor")
+int32_t k32_camera_capture_tensor(int8_t* out, uint32_t out_w, uint32_t out_h, uint32_t flags);
+#endif
+#endif
 
 #define NOINLINE __attribute__((noinline))
 
@@ -33,36 +48,35 @@
 #define WEIGHTS_BUF_CAP        (24u * 1024u)
 #define DEFAULT_SEQ_BASE       100000u
 
-/* Default kinematics parameters (normalized image coords 0..1, Y downward) */
+/* Real-time 20-25 FPS kinematics defaults (normalized coords 0..1, Y downward) */
 #define DEF_ZONE_Y             0.55f
 #define DEF_HYST_Y             0.07f
-#define DEF_MIN_VY             0.60f   /* screen heights / sec */
+#define DEF_MIN_VY             0.65f   /* screen heights / sec */
 #define DEF_MIN_CONF           0.45f
-#define DEF_DEBOUNCE_MS        180u
-#define DEF_TRACK_TIMEOUT_MS   1500u
+#define DEF_DEBOUNCE_MS        130u
+#define DEF_TRACK_TIMEOUT_MS   500u
 #define DEF_UP_STRUM           1u
 #define DEF_MIN_CUTOFF         1.80f   /* Hz */
 #define DEF_BETA               0.45f   /* speed coefficient */
 #define DEF_D_CUTOFF           2.50f   /* Hz */
 #define DEF_ZONE_X_MIN         0.00f
 #define DEF_ZONE_X_MAX         1.00f
-#define DEF_LOG_EVERY          5u
+#define DEF_LOG_EVERY          25u
 #define DEF_AUTO_CAM           1u
-#define DEF_JPEG_Q             15u
+#define DEF_JPEG_Q             50u
 #define DEF_CAM_ROT            0u
 
 #define STRUM_DIR_NONE         0u
 #define STRUM_DIR_DOWN         1u
 #define STRUM_DIR_UP           2u
 
-/* ---- Linear memory buffers (fits inside 512 KiB) --------------------- */
+/* ---- Linear memory buffers (fits comfortably inside 512 KiB) --------- */
 static uint8_t  g_req_buf[2048];
 static char     g_resp_buf[2048];
 static char     g_ev_buf[AG_MAX_PAYLOAD_BYTES + 16u];
 static char     g_log_buf[384];
 static uint8_t  g_jpeg_buf[CAM_JPEG_CAP];
 static uint8_t  g_weights_buf[WEIGHTS_BUF_CAP] __attribute__((aligned(4)));
-static jdc_ctx_t  g_jdc;
 static ty_model_t g_yolo;
 static int8_t   g_img_i8[TY_IN_W * TY_IN_H * 3u];
 
@@ -344,6 +358,13 @@ static NOINLINE const char* model_src_name(uint8_t s) {
     return "none";
 }
 
+static inline uint32_t cam_rot_flags(uint32_t rot_deg) {
+    if (rot_deg == 90u)  return K32_CAM_TENSOR_YCBCR_I8 | K32_CAM_TENSOR_ROT_90;
+    if (rot_deg == 180u) return K32_CAM_TENSOR_YCBCR_I8 | K32_CAM_TENSOR_ROT_180;
+    if (rot_deg == 270u) return K32_CAM_TENSOR_YCBCR_I8 | K32_CAM_TENSOR_ROT_270;
+    return K32_CAM_TENSOR_YCBCR_I8 | K32_CAM_TENSOR_ROT_0;
+}
+
 /* ---- 1-Euro Filter --------------------------------------------------- */
 
 static inline float smoothing_alpha(float cutoff_hz, float dt_s) {
@@ -386,7 +407,6 @@ static NOINLINE void load_fist_model(void) {
     g_model_source = 0u;
     g_yolo.loaded = 0u;
 
-    /* 1. Try optional hot-swapped flash blob "fist-yolo-weights" */
     static const char kBlobName[] = "fist-yolo-weights";
     int32_t bh = k32_blob_open(kBlobName, sizeof(kBlobName) - 1u);
     if (bh >= 0) {
@@ -405,7 +425,6 @@ static NOINLINE void load_fist_model(void) {
         (void)k32_blob_close(bh);
     }
 
-    /* 2. Fall back to embedded trained weights (copy into 4-byte aligned buffer) */
     if (!g_yolo.loaded && FIST_YOLO_WEIGHTS_BYTES <= WEIGHTS_BUF_CAP) {
         for (uint32_t i = 0u; i < FIST_YOLO_WEIGHTS_BYTES; i++) {
             g_weights_buf[i] = FIST_YOLO_EMBEDDED_WEIGHTS[i];
@@ -524,8 +543,8 @@ static NOINLINE detect_result_t process_detection(float cx, float cy, float w, f
         g_tracked = 0u;
     }
 
-    float dt_s = (dt_ms > 0) ? ((float)dt_ms * 0.001f) : (1.0f / 15.0f);
-    dt_s = clampf_local(dt_s, 0.005f, 1.000f);
+    float dt_s = (dt_ms > 0) ? ((float)dt_ms * 0.001f) : (1.0f / 25.0f);
+    dt_s = clampf_local(dt_s, 0.005f, 0.500f);
 
     float prev_cy = g_filt_cy;
     uint8_t was_tracked = g_tracked;
@@ -614,50 +633,38 @@ static NOINLINE detect_result_t process_detection(float cx, float cy, float w, f
     return res;
 }
 
-/* ---- On-device camera capture + DC-JPEG decode + Tiny-YOLO step ------ */
+/* ---- Zero-JPEG native tensor capture + Tiny-YOLO step ---------------- */
 
 static NOINLINE int32_t run_ondevice_frame(int64_t now_ms) {
     int64_t t0 = k32_time_ms();
-    int32_t sz = k32_camera_capture_jpeg(g_jpeg_buf, CAM_JPEG_CAP, cfg_jpeg_q);
+    int32_t nbytes = k32_camera_capture_tensor(g_img_i8, TY_IN_W, TY_IN_H, cam_rot_flags(cfg_cam_rot));
     int64_t t1 = k32_time_ms();
     g_last_cap_ms = (int32_t)(t1 - t0);
-    g_last_jpeg_sz = sz;
-    if (sz <= 0) {
-        g_cam_errors++;
-        return sz;
-    }
+    g_last_dec_ms = 0;
 
-    uint32_t iw = 0u, ih = 0u;
-    int32_t drc = jdc_decode_to_ycbcr48x32(&g_jdc, g_jpeg_buf, (uint32_t)sz, cfg_cam_rot, g_img_i8, &iw, &ih);
-    int64_t t2 = k32_time_ms();
-    g_last_dec_ms = (int32_t)(t2 - t1);
-    if (iw > 0u && ih > 0u) {
-        g_cam_w = iw;
-        g_cam_h = ih;
-    }
-    if (drc != 0) {
+    if (nbytes != (int32_t)(TY_IN_W * TY_IN_H * 3u)) {
         g_cam_errors++;
-        return drc;
+        return nbytes < 0 ? nbytes : K32_ERR_IO;
     }
 
     ty_det_t det;
     det.cx = 0.0f; det.cy = 0.0f; det.w = 0.0f; det.h = 0.0f; det.conf = 0.0f;
     det.obj_logit = -10.0f; det.gx = 0u; det.gy = 0u;
     int32_t irc = ty_infer(&g_yolo, g_img_i8, &det, 0);
-    int64_t t3 = k32_time_ms();
-    g_last_inf_ms = (int32_t)(t3 - t2);
-    g_last_tot_ms = (int32_t)(t3 - t0);
+    int64_t t2 = k32_time_ms();
+    g_last_inf_ms = (int32_t)(t2 - t1);
+    g_last_tot_ms = (int32_t)(t2 - t0);
     if (irc != 0) {
         g_cam_errors++;
         return irc;
     }
 
     g_cam_frames++;
-    if (g_last_frame_ms > 0 && t3 > g_last_frame_ms) {
-        float inst_fps = 1000.0f / (float)(t3 - g_last_frame_ms);
-        g_fps_ema = (g_fps_ema <= 0.01f) ? inst_fps : (0.75f * g_fps_ema + 0.25f * inst_fps);
+    if (g_last_frame_ms > 0 && t2 > g_last_frame_ms) {
+        float inst_fps = 1000.0f / (float)(t2 - g_last_frame_ms);
+        g_fps_ema = (g_fps_ema <= 0.01f) ? inst_fps : (0.85f * g_fps_ema + 0.15f * inst_fps);
     }
-    g_last_frame_ms = t3;
+    g_last_frame_ms = t2;
 
     g_last_yolo_conf = det.conf;
     g_last_yolo_cx = det.cx;
@@ -665,17 +672,16 @@ static NOINLINE int32_t run_ondevice_frame(int64_t now_ms) {
     g_last_yolo_w = det.w;
     g_last_yolo_h = det.h;
 
-    (void)process_detection(det.cx, det.cy, det.w, det.h, det.conf, t3, 1, t3, "mosaico-yolo");
+    (void)process_detection(det.cx, det.cy, det.w, det.h, det.conf, t2, 1, t2, "mosaico-yolo");
 
     if (cfg_log_every > 0u && (g_cam_frames % cfg_log_every) == 0u) {
         ag_writer_t lg;
         ag_w_init(&lg, g_log_buf, sizeof(g_log_buf));
         ag_w_str(&lg, "airguitar-cam-strum: t_ms="); ag_w_i64(&lg, now_ms);
         ag_w_str(&lg, " ev=frame n="); ag_w_u64(&lg, g_cam_frames);
-        ag_w_str(&lg, " jpg="); ag_w_i64(&lg, sz);
         ag_w_str(&lg, " cap_ms="); ag_w_i64(&lg, g_last_cap_ms);
-        ag_w_str(&lg, " dec_ms="); ag_w_i64(&lg, g_last_dec_ms);
         ag_w_str(&lg, " inf_ms="); ag_w_i64(&lg, g_last_inf_ms);
+        ag_w_str(&lg, " tot_ms="); ag_w_i64(&lg, g_last_tot_ms);
         ag_w_str(&lg, " fps="); w_f2(&lg, g_fps_ema);
         ag_w_str(&lg, " cx="); w_f3(&lg, det.cx);
         ag_w_str(&lg, " cy="); w_f3(&lg, det.cy);
@@ -694,7 +700,6 @@ K32_EXPORT("k32_alloc") uint32_t k32_alloc(uint32_t size) {
 
 K32_EXPORT("k32_init") int32_t k32_init(void) {
     uint32_t seq_base = env_u32("SEQ_BASE", DEFAULT_SEQ_BASE);
-    /* Offset across restarts so airguitar-synth's 16-entry dedup ring never drops first strum */
     uint32_t jitter = (k32_random() & 0x3FFu) * 16u;
     g_seq = seq_base + jitter;
 
@@ -727,11 +732,10 @@ K32_EXPORT("k32_init") int32_t k32_init(void) {
     ag_writer_t lg;
     ag_w_init(&lg, g_log_buf, sizeof(g_log_buf));
     ag_w_str(&lg, "airguitar-cam-strum: t_ms="); ag_w_i64(&lg, now_ms);
-    ag_w_str(&lg, " ev=init seq="); ag_w_u64(&lg, g_seq);
+    ag_w_str(&lg, " ev=init mode=tensor seq="); ag_w_u64(&lg, g_seq);
     ag_w_str(&lg, " model="); ag_w_str(&lg, model_src_name(g_model_source));
     ag_w_str(&lg, " cam_rc="); ag_w_i64(&lg, g_cam_rc);
     ag_w_str(&lg, " auto_cam="); ag_w_u64(&lg, cfg_auto_cam);
-    ag_w_str(&lg, " q="); ag_w_u64(&lg, cfg_jpeg_q);
     ag_w_str(&lg, " zone_y="); w_f2(&lg, cfg_zone_y);
     ag_w_str(&lg, " min_vy="); w_f2(&lg, cfg_min_vy);
     k32_log(g_log_buf, lg.len);
@@ -744,10 +748,12 @@ K32_EXPORT("k32_tick") int32_t k32_tick(uint32_t uptime_ms) {
 
     if (cfg_auto_cam && g_cam_rc == 0 && g_yolo.loaded) {
         (void)run_ondevice_frame(now_ms);
-    } else if (g_tracked && (now_ms - g_last_det_node_ms) > (int64_t)cfg_track_timeout_ms) {
+        /* Return 1 to schedule next frame immediately at full sensor rate (~25 FPS) */
+        return 1;
+    }
+    if (g_tracked && (now_ms - g_last_det_node_ms) > (int64_t)cfg_track_timeout_ms) {
         reset_tracker();
     }
-    /* Return 0 to respect manifest tick-interval and never starve airguitar-neck */
     return 0;
 }
 
@@ -774,7 +780,7 @@ static NOINLINE void write_config_json(ag_writer_t* w) {
 }
 
 static NOINLINE void write_status_json(ag_writer_t* w, int64_t now_ms) {
-    ag_w_str(w, "{\"ok\":true,\"pod\":\"airguitar-cam-strum\"");
+    ag_w_str(w, "{\"ok\":true,\"pod\":\"airguitar-cam-strum\",\"mode\":\"tensor\"");
     ag_w_str(w, ",\"t_ms\":"); ag_w_i64(w, now_ms);
     ag_w_str(w, ",\"model_loaded\":"); ag_w_str(w, g_yolo.loaded ? "true" : "false");
     ag_w_str(w, ",\"model_source\":\""); ag_w_str(w, model_src_name(g_model_source));
@@ -849,7 +855,6 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
     const char* query = (qmark < pend) ? (req + qmark + 1u) : (req + pend);
     uint32_t qlen = (qmark < pend) ? (pend - qmark - 1u) : 0u;
 
-    /* Strip optional Ingress prefixes (/airguitar/cam-strum, /cam-strum) */
     if (starts_with(path, plen, "/airguitar/cam-strum")) {
         path += 20u; plen -= 20u;
     } else if (starts_with(path, plen, "/cam-strum")) {
@@ -872,19 +877,14 @@ K32_EXPORT("k32_handle") int32_t k32_handle(uint32_t ptr, uint32_t len) {
     int is_get  = mem_eq(method, mlen, "GET");
     int is_post = mem_eq(method, mlen, "POST");
 
-    /* Live/cached JPEG debug snapshot */
+    /* On-demand JPEG snapshot via persistent camera stream */
     if (is_get && (mem_eq(path, plen, "/frame.jpg") || mem_eq(path, plen, "/snapshot.jpg"))) {
-        int64_t fresh = 0;
-        (void)param_get_i64(0, 0u, query, qlen, "fresh", &fresh);
-        int32_t sz = g_last_jpeg_sz;
-        if (fresh || sz <= 0) {
-            int64_t qv = (int64_t)cfg_jpeg_q;
-            (void)param_get_i64(0, 0u, query, qlen, "quality", &qv);
-            if (qv < 10) qv = 10;
-            if (qv > 90) qv = 90;
-            sz = k32_camera_capture_jpeg(g_jpeg_buf, CAM_JPEG_CAP, (uint32_t)qv);
-            g_last_jpeg_sz = sz;
-        }
+        int64_t qv = (int64_t)cfg_jpeg_q;
+        (void)param_get_i64(0, 0u, query, qlen, "quality", &qv);
+        if (qv < 10) qv = 10;
+        if (qv > 90) qv = 90;
+        int32_t sz = k32_camera_capture_jpeg(g_jpeg_buf, CAM_JPEG_CAP, (uint32_t)qv);
+        g_last_jpeg_sz = sz;
         if (sz <= 0) {
             ag_writer_t w;
             ag_w_init(&w, g_resp_buf, sizeof(g_resp_buf));

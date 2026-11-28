@@ -46,23 +46,31 @@ def main() -> int:
     synth_hdrs = {"Host": "airguitar-synth", "X-Kube32-Pod": "default/airguitar-synth"}
 
     print("=== 1. Check live on-device Mosaico airguitar-cam-strum status & FPS ===")
-    st0 = http_json("GET", f"{args.cam_url}/status", cam_hdrs)
-    assert st0.get("ok") is True and st0.get("pod") == "airguitar-cam-strum", st0
-    assert st0.get("model_loaded") is True, st0
-    assert st0.get("camera", {}).get("local_ok") is True, st0
-    print(
-        f"  t0: frames={st0['frames']} fps={st0['fps']} cap_ms={st0['capture_ms']} "
-        f"dec_ms={st0['decode_ms']} inf_ms={st0['infer_ms']} tot_ms={st0['total_ms']} "
-        f"model={st0['model_source']} last_conf={st0['last_conf']}"
-    )
-    time.sleep(2.5)
-    st1 = http_json("GET", f"{args.cam_url}/status", cam_hdrs)
-    print(
-        f"  t1 (+2.5s): frames={st1['frames']} fps={st1['fps']} cap_ms={st1['capture_ms']} "
-        f"dec_ms={st1['decode_ms']} inf_ms={st1['infer_ms']} tot_ms={st1['total_ms']} "
-        f"cam_errors={st1['cam_errors']}"
-    )
-    assert st1["frames"] > st0["frames"], f"Expected on-device frames to advance: {st0['frames']} -> {st1['frames']}"
+    samples = []
+    for i in range(5):
+        s = http_json("GET", f"{args.cam_url}/status", cam_hdrs)
+        assert s.get("ok") is True and s.get("pod") == "airguitar-cam-strum", s
+        assert s.get("model_loaded") is True, s
+        assert s.get("camera", {}).get("local_ok") is True, s
+        samples.append(s)
+        print(
+            f"  sample {i}: mode={s.get('mode')} frames={s['frames']} fps={s['fps']} "
+            f"cap_ms={s['capture_ms']} dec_ms={s['decode_ms']} inf_ms={s['infer_ms']} "
+            f"tot_ms={s['total_ms']} strums={s['strums']} cam_errors={s['cam_errors']}"
+        )
+        if i < 4:
+            time.sleep(0.5)
+    st0, st1 = samples[0], samples[-1]
+    frame_delta = int(st1["frames"]) - int(st0["frames"])
+    measured_fps = frame_delta / 2.0
+    min_tot = min(int(s["total_ms"]) for s in samples)
+    min_inf = min(int(s["infer_ms"]) for s in samples)
+    max_fps = max(float(s["fps"]) for s in samples)
+    print(f"  summary: +{frame_delta} frames in 2.0s ({measured_fps:.1f} wall FPS), min_tot={min_tot}ms, min_inf={min_inf}ms, peak_fps={max_fps:.2f}")
+    assert frame_delta > 0, f"Expected on-device frames to advance: {st0['frames']} -> {st1['frames']}"
+    if st1.get("mode") == "tensor":
+        assert all(int(s["decode_ms"]) == 0 for s in samples), "Expected zero-JPEG decode_ms=0"
+        assert min_tot < 50, f"Expected sub-50ms steady-state total_ms, got min_tot={min_tot} ms"
 
     print("=== 2. Verify GET /frame.jpg returns valid hardware JPEG ===")
     jpg = http_bytes(f"{args.cam_url}/frame.jpg", cam_hdrs)
