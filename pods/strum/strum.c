@@ -234,6 +234,7 @@ static NOINLINE int32_t emit_strum(uint32_t press_ms, const char* src, int64_t n
     msg.seq = ++seq_counter;
     msg.t_atom_ms = now_ms;
     msg.press_ms = press_ms;
+    msg.pluck_mask = 0u;
 
     uint32_t n = ag_encode_strum(ev_buf, sizeof(ev_buf), &msg);
     int32_t rc = (n > 0u) ? k32_event_emit(AG_TOPIC_STRUM, AG_TOPIC_STRUM_LEN, ev_buf, n) : K32_ERR_TOOBIG;

@@ -206,8 +206,9 @@ typedef struct {
 /* Topic: airguitar.strum */
 typedef struct {
     uint32_t seq;        /* Monotonic strum seq (echoed in airguitar.play) */
-    int64_t  t_atom_ms;  /* k32_time_ms() on AtomS3 Lite */
-    uint32_t press_ms;   /* Button hold duration in ms (0 if HTTP/sim triggered) */
+    int64_t  t_atom_ms;  /* k32_time_ms() on strummer device */
+    uint32_t press_ms;   /* Button hold duration in ms (0 if HTTP/sim/touch triggered) */
+    uint8_t  pluck_mask; /* Optional 6-bit string mask (0..63); 0 = full strum (legacy/Atom/cam) */
 } ag_strum_msg_t;
 
 /* Topic: airguitar.state */
@@ -358,7 +359,7 @@ static inline uint32_t ag_encode_control(char* buf, uint32_t cap, const ag_contr
     return ag_w_finish(&w);
 }
 
-/* {"v":1,"seq":2,"t_atom":2345,"dur":38} */
+/* {"v":1,"seq":2,"t_atom":2345,"dur":38} or with optional ,"pm":<1..63> */
 static inline uint32_t ag_encode_strum(char* buf, uint32_t cap, const ag_strum_msg_t* m) {
     ag_writer_t w;
     ag_w_init(&w, buf, cap);
@@ -366,6 +367,10 @@ static inline uint32_t ag_encode_strum(char* buf, uint32_t cap, const ag_strum_m
     ag_w_str(&w, ",\"seq\":");    ag_w_u64(&w, m->seq);
     ag_w_str(&w, ",\"t_atom\":"); ag_w_i64(&w, m->t_atom_ms);
     ag_w_str(&w, ",\"dur\":");    ag_w_u64(&w, m->press_ms);
+    uint32_t pm = (uint32_t)(m->pluck_mask & AG_ALL_STRINGS_MASK);
+    if (pm != 0u) {
+        ag_w_str(&w, ",\"pm\":"); ag_w_u64(&w, pm);
+    }
     ag_w_ch(&w, '}');
     return ag_w_finish(&w);
 }
@@ -420,14 +425,16 @@ static inline int ag_decode_control(const char* data, uint32_t len, ag_control_m
 
 static inline int ag_decode_strum(const char* data, uint32_t len, ag_strum_msg_t* out) {
     if (!data || !out) return 0;
-    uint32_t seq = 0u, dur = 0u;
+    uint32_t seq = 0u, dur = 0u, pm = 0u;
     int64_t t_atom = 0;
     if (!ag_json_get_u32(data, len, "seq", &seq)) return 0;
     if (!ag_json_get_i64(data, len, "t_atom", &t_atom)) return 0;
     (void)ag_json_get_u32(data, len, "dur", &dur);
+    (void)ag_json_get_u32(data, len, "pm", &pm);
     out->seq = seq;
     out->t_atom_ms = t_atom;
     out->press_ms = dur;
+    out->pluck_mask = (uint8_t)(pm & AG_ALL_STRINGS_MASK);
     return 1;
 }
 
