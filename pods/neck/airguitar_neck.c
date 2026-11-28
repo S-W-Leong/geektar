@@ -107,6 +107,8 @@ static uint8_t req_buf[1024];
 static char out_buf[1152];
 static uint32_t out_len;
 static char ev_buf[AG_MAX_PAYLOAD_BYTES + 16u];
+/* Scratch RGB565 buffer for single-call k32_display_blit of big HUD text (max 96x20 px) */
+static uint16_t g_blit_buf[96u * 20u];
 
 static bmi270_wasm_t g_imu;
 static neck_tracker_t g_nt;
@@ -262,25 +264,38 @@ static uint16_t big_glyph_bits(char c) {
     }
 }
 
+/* Render a 3x5 scaled string into g_blit_buf and flush in ONE k32_display_blit
+ * call (replaces 35-65 separate blocking QSPI k32_display_rect calls!). */
 static NOINLINE void draw_big_str(int32_t x, int32_t y, const char* s, int32_t scale, uint16_t fg, uint16_t bg) {
+    uint32_t n = slen(s);
+    if (n == 0u || scale <= 0) return;
     int32_t adv = 4 * scale;
-    while (*s) {
-        uint16_t bits = big_glyph_bits(*s++);
-        (void)k32_display_rect(x, y, 3 * scale, 5 * scale, bg);
+    int32_t w = (int32_t)n * adv - scale;
+    int32_t h = 5 * scale;
+    if (w <= 0 || h <= 0 || (uint32_t)(w * h) > (uint32_t)(sizeof(g_blit_buf) / sizeof(g_blit_buf[0]))) {
+        return;
+    }
+    uint32_t total = (uint32_t)(w * h);
+    for (uint32_t i = 0u; i < total; i++) g_blit_buf[i] = bg;
+
+    for (uint32_t ci = 0u; ci < n; ci++) {
+        uint16_t bits = big_glyph_bits(s[ci]);
+        int32_t gx0 = (int32_t)ci * adv;
         for (int32_t row = 0; row < 5; row++) {
             uint16_t rbits = (uint16_t)((bits >> ((4 - row) * 3)) & 7u);
-            if (rbits == 7u) {
-                (void)k32_display_rect(x, y + row * scale, 3 * scale, scale, fg);
-            } else {
-                for (int32_t col = 0; col < 3; col++) {
-                    if (rbits & (4u >> col)) {
-                        (void)k32_display_rect(x + col * scale, y + row * scale, scale, scale, fg);
-                    }
+            if (!rbits) continue;
+            for (int32_t col = 0; col < 3; col++) {
+                if (!(rbits & (4u >> col))) continue;
+                int32_t px0 = gx0 + col * scale;
+                int32_t py0 = row * scale;
+                for (int32_t sy = 0; sy < scale; sy++) {
+                    uint16_t* dst = g_blit_buf + (py0 + sy) * w + px0;
+                    for (int32_t sx = 0; sx < scale; sx++) dst[sx] = fg;
                 }
             }
         }
-        x += adv;
     }
+    (void)k32_display_blit(x, y, w, h, g_blit_buf);
 }
 
 /* ---- Display rendering (480x480 AMOLED, dirty-region updates) -------- */
@@ -410,9 +425,9 @@ static NOINLINE void draw_hud(uint8_t force) {
 
     int cal_chg  = force || (g_ui_cal != g_nt.calibrated);
     int fret_chg = force || (g_ui_fret != g_nt.fret);
-    int x_chg    = force || (dx_mm >= 2);
+    int x_chg    = force || (dx_mm >= 5);
     int mask_chg = force || (g_ui_mask != g_strings_mask);
-    int alin_chg = force || (da_px >= 2);
+    int alin_chg = force || (da_px >= 6);
 
     if (!cal_chg && !fret_chg && !x_chg && !mask_chg && !alin_chg) {
         return;
@@ -520,24 +535,31 @@ static NOINLINE void update_display(int64_t now_ms) {
     uint8_t prev_mask = g_ui_mask;
     uint8_t prev_flash = g_ui_flash_mask;
 
+    /* Subtle HUD divider flash on any strum (1 tiny QSPI rect, zero full-screen stall) */
+    if ((active_flash != 0u) != (prev_flash != 0u)) {
+        (void)k32_display_rect(0, HUD_H - 3, g_disp_w, 3, active_flash ? C_GOLD : C_HUD_DIVIDER);
+    }
+
     for (uint32_t i = 0u; i < AG_NUM_STRINGS; i++) {
         uint8_t bit = (uint8_t)(1u << i);
         uint8_t now_p = (g_strings_mask & bit) ? 1u : 0u;
         uint8_t old_p = (prev_mask & bit) ? 1u : 0u;
-        uint8_t now_f = (active_flash & bit) ? 1u : 0u;
-        uint8_t old_f = (prev_flash & bit) ? 1u : 0u;
+        /* Only flash pressed strings on fretboard (open strums use the fast HUD gold bar) */
+        uint8_t now_f = (now_p && (active_flash & bit)) ? 1u : 0u;
+        uint8_t old_f = (old_p && (prev_flash & bit)) ? 1u : 0u;
         int32_t dx = g_touch_x[i] - g_ui_touch_x[i];
         if (dx < 0) dx = -dx;
-        if (now_p != old_p || now_f != old_f || (now_p && dx >= 10)) {
+        if (now_p != old_p || now_f != old_f || (now_p && dx >= 16)) {
             draw_string_strip(i, now_p, now_f, g_touch_x[i]);
             g_ui_touch_x[i] = g_touch_x[i];
         }
     }
     g_ui_flash_mask = active_flash;
 
-    /* Update HUD immediately on calibration/fret/mask change, else at ~25 Hz (40 ms) */
+    /* Update HUD immediately on calibration/fret/mask change, else throttle to ~12 Hz (80 ms)
+     * so QSPI DMA stays light and Core 0 never starves airguitar.strum or Core 1 camera. */
     if (g_ui_cal != g_nt.calibrated || g_ui_fret != g_nt.fret ||
-        g_ui_mask != g_strings_mask || (now_ms - g_last_hud_draw_ms) >= 40) {
+        g_ui_mask != g_strings_mask || (now_ms - g_last_hud_draw_ms) >= 80) {
         draw_hud(0u);
         g_last_hud_draw_ms = now_ms;
     }
@@ -607,7 +629,7 @@ static NOINLINE void do_calibrate(int64_t now_ms, uint32_t seq, int64_t t_atom_m
     nt_calibrate(&g_nt, now_ms);
     log_calibration(now_ms, seq, t_atom_ms, act_name);
     (void)emit_state(now_ms);
-    update_display(now_ms);
+    /* Display refresh happens asynchronously in k32_tick (zero QSPI delay in k32_event) */
 }
 
 static NOINLINE void do_reset(int64_t now_ms, uint32_t seq, int64_t t_atom_ms) {
@@ -619,7 +641,7 @@ static NOINLINE void do_reset(int64_t now_ms, uint32_t seq, int64_t t_atom_ms) {
     put(" cal=0");
     log_out();
     (void)emit_state(now_ms);
-    update_display(now_ms);
+    /* Display refresh happens asynchronously in k32_tick (zero QSPI delay in k32_event) */
 }
 
 /* ---- Touch polling (5-point CST9220 -> 6-bit string mask + HUD zero tap) ---- */
@@ -871,8 +893,8 @@ K32_EXPORT("k32_event") int32_t k32_event(uint32_t topic_ptr, uint32_t topic_len
             do_calibrate(now_ms, strum.seq, strum.t_atom_ms, "auto_cal_on_strum");
         }
 
-        poll_touch(now_ms);
-
+        /* Emit airguitar.play FIRST with zero blocking I2C or QSPI display calls!
+         * Touch & IMU are already kept fresh every ~15-20 ms by k32_tick. */
         uint8_t latch_fret = g_nt.fret;
         int32_t latch_xmm = (int32_t)(g_nt.x_filt_mm + (g_nt.x_filt_mm >= 0.0f ? 0.5f : -0.5f));
         nt_latch_strum(&g_nt, now_ms, NT_LOOKBACK_MS, &latch_fret, &latch_xmm);
@@ -890,9 +912,9 @@ K32_EXPORT("k32_event") int32_t k32_event(uint32_t topic_ptr, uint32_t topic_len
         int32_t rc = (n > 0u) ? k32_event_emit(AG_TOPIC_PLAY, AG_TOPIC_PLAY_LEN, ev_buf, n) : K32_ERR_TOOBIG;
         g_play_count++;
 
+        /* Schedule visual strum flash for next k32_tick (never block k32_event!) */
         g_flash_mask = (g_strings_mask != 0u) ? g_strings_mask : AG_ALL_STRINGS_MASK;
-        g_flash_until_ms = now_ms + 180;
-        update_display(now_ms);
+        g_flash_until_ms = now_ms + 140;
 
         char sbuf[32];
         ag_format_strings_mask(play.strings_mask, sbuf, sizeof(sbuf));
