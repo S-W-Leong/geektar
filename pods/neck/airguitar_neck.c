@@ -137,6 +137,7 @@ static int64_t g_last_state_emit_ms = 0;
 static int64_t g_last_hud_draw_ms = 0;
 static int64_t g_flash_until_ms = 0;
 static uint8_t g_flash_mask = 0u;
+static uint8_t g_pluck_flash_mask = 0u;
 
 /* Previous rendered UI values for dirty-region diffing */
 static uint8_t g_ui_inited = 0u;
@@ -517,14 +518,17 @@ static NOINLINE void draw_full_screen(void) {
         (void)k32_display_rect(kFretWireX[w], HUD_H, 2, g_disp_h - HUD_H, C_FRET_WIRE);
     }
     (void)draw_hud_step(1u);
+    uint8_t drawn_flash = 0u;
     for (uint32_t i = 0u; i < AG_NUM_STRINGS; i++) {
-        uint8_t pressed = (g_strings_mask & (1u << i)) ? 1u : 0u;
-        uint8_t flash = (g_flash_mask & (1u << i)) ? 1u : 0u;
+        uint8_t bit = (uint8_t)(1u << i);
+        uint8_t pressed = (g_strings_mask & bit) ? 1u : 0u;
+        uint8_t flash = ((pressed && (g_flash_mask & bit)) || (g_pluck_flash_mask & bit)) ? 1u : 0u;
         draw_string_strip(i, pressed, flash, g_touch_x[i]);
         g_ui_touch_x[i] = g_touch_x[i];
+        if (flash) drawn_flash |= bit;
     }
     g_ui_mask = g_strings_mask;
-    g_ui_flash_mask = g_flash_mask;
+    g_ui_flash_mask = drawn_flash;
     g_ui_inited = 1u;
 }
 
@@ -539,7 +543,8 @@ static NOINLINE void update_display(int64_t now_ms) {
     }
 
     uint8_t active_flash = (now_ms < g_flash_until_ms) ? g_flash_mask : 0u;
-    uint8_t div_flash = active_flash ? 1u : 0u;
+    uint8_t active_pluck_flash = (now_ms < g_flash_until_ms) ? g_pluck_flash_mask : 0u;
+    uint8_t div_flash = (active_flash || active_pluck_flash) ? 1u : 0u;
 
     /* 1. Fast 1-rect gold divider flash on strum */
     if (div_flash != g_ui_div_flash) {
@@ -553,8 +558,8 @@ static NOINLINE void update_display(int64_t now_ms) {
         uint8_t bit = (uint8_t)(1u << i);
         uint8_t now_p = (g_strings_mask & bit) ? 1u : 0u;
         uint8_t old_p = (g_ui_mask & bit) ? 1u : 0u;
-        uint8_t now_f = (now_p && (active_flash & bit)) ? 1u : 0u;
-        uint8_t old_f = (old_p && (g_ui_flash_mask & bit)) ? 1u : 0u;
+        uint8_t now_f = ((now_p && (active_flash & bit)) || (active_pluck_flash & bit)) ? 1u : 0u;
+        uint8_t old_f = (g_ui_flash_mask & bit) ? 1u : 0u;
         int32_t dx = g_touch_x[i] - g_ui_touch_x[i];
         if (dx < 0) dx = -dx;
         if (now_p != old_p || now_f != old_f || (now_p && dx >= 16)) {
@@ -565,7 +570,6 @@ static NOINLINE void update_display(int64_t now_ms) {
             return;
         }
     }
-    g_ui_flash_mask = active_flash;
 
     /* 3. At most ONE dirty HUD widget (urgent cal/fret/pills immediately, else ~12 Hz) */
     if (g_ui_cal != g_nt.calibrated || g_ui_fret != g_nt.fret ||
@@ -911,11 +915,26 @@ K32_EXPORT("k32_event") int32_t k32_event(uint32_t topic_ptr, uint32_t topic_len
         int32_t latch_xmm = (int32_t)(g_nt.x_filt_mm + (g_nt.x_filt_mm >= 0.0f ? 0.5f : -0.5f));
         nt_latch_strum(&g_nt, now_ms, NT_LOOKBACK_MS, &latch_fret, &latch_xmm);
 
+        uint8_t pm = (uint8_t)(strum.pluck_mask & AG_ALL_STRINGS_MASK);
+
         ag_play_msg_t play;
         play.seq = strum.seq;
         play.calibrated = g_nt.calibrated;
-        play.fret = latch_fret;
-        play.strings_mask = g_strings_mask;
+        if (pm != 0u) {
+            /* Individual string pluck / swipe from Mosaico #2 strummer:
+             * play ONLY the plucked string(s). If other strings are held on
+             * Mosaico #1 but the plucked string itself is not fretted, ring
+             * it open (fret 0); otherwise apply the latched neck fret. */
+            play.strings_mask = pm;
+            if (g_strings_mask != 0u && (pm & g_strings_mask) == 0u) {
+                play.fret = 0u;
+            } else {
+                play.fret = latch_fret;
+            }
+        } else {
+            play.fret = latch_fret;
+            play.strings_mask = g_strings_mask;
+        }
         play.x_mm = latch_xmm;
         play.t_atom_ms = strum.t_atom_ms;
         play.t_mosaico_ms = now_ms;
@@ -925,7 +944,13 @@ K32_EXPORT("k32_event") int32_t k32_event(uint32_t topic_ptr, uint32_t topic_len
         g_play_count++;
 
         /* Schedule visual strum flash for next k32_tick (never block k32_event!) */
-        g_flash_mask = (g_strings_mask != 0u) ? g_strings_mask : AG_ALL_STRINGS_MASK;
+        if (pm != 0u) {
+            g_pluck_flash_mask = pm;
+            g_flash_mask = pm;
+        } else {
+            g_pluck_flash_mask = 0u;
+            g_flash_mask = (g_strings_mask != 0u) ? g_strings_mask : AG_ALL_STRINGS_MASK;
+        }
         g_flash_until_ms = now_ms + 140;
 
         char sbuf[32];
@@ -939,6 +964,7 @@ K32_EXPORT("k32_event") int32_t k32_event(uint32_t topic_ptr, uint32_t topic_len
         put(" raw_fret="); put_u64(g_nt.raw_fret);
         put(" x_mm="); put_i64(play.x_mm);
         put(" mask="); put_hex2(play.strings_mask);
+        put(" pm="); put_hex2(pm);
         put(" strings="); put(sbuf);
         put(" emit_rc="); put_i64(rc);
         log_out();

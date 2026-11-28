@@ -84,6 +84,7 @@ spec:
   enableServiceLinks: false
   nodeSelector:
     kube32.io/board: esp-mosaico
+    geektar.io/role: neck
   containers:
     - name: neck
       image: wasm://inline/airguitar-neck
