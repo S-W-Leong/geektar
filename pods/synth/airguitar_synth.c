@@ -1363,11 +1363,14 @@ static void flush_pending_strum(void) {
     }
     mark_seq_played(g_pending_msg.seq);
     g_fallback_count++;
+    uint8_t fb_mask = g_pending_msg.pluck_mask != 0u
+                          ? g_pending_msg.pluck_mask
+                          : (g_have_state ? g_state_mask : 0u);
     (void)play_guitar_strum(SRC_PLAYER, "strum-fallback",
                             g_pending_msg.seq,
                             g_calibrated,
                             g_have_state ? g_state_fret : 0u,
-                            g_have_state ? g_state_mask : 0u,
+                            fb_mask,
                             g_have_state ? g_state_x_mm : 0,
                             g_pending_msg.t_atom_ms,
                             g_have_state ? g_state_t_mos_ms : 0);
@@ -1618,8 +1621,26 @@ K32_EXPORT("k32_event") int32_t k32_event(uint32_t topic_ptr, uint32_t topic_len
         g_state_x_mm = p.x_mm;
         g_state_t_mos_ms = p.t_mosaico_ms;
 
-        (void)play_guitar_strum(SRC_PLAYER, "mosaico-play", p.seq, p.calibrated,
-                                p.fret, p.strings_mask, p.x_mm, p.t_atom_ms, p.t_mosaico_ms);
+        if (p.has_frets) {
+            uint8_t raw_mask = (uint8_t)(p.strings_mask & AG_ALL_STRINGS_MASK);
+            uint8_t play_mask = raw_mask != 0u ? raw_mask : AG_ALL_STRINGS_MASK;
+            int8_t frets[AG_NUM_STRINGS];
+            for (uint32_t s = 0u; s < AG_NUM_STRINGS; s++) {
+                if ((play_mask & (1u << s)) != 0u && p.frets[s] >= 0) {
+                    int8_t f = p.frets[s] > (int8_t)AG_MAX_FRET ? (int8_t)AG_MAX_FRET : p.frets[s];
+                    frets[s] = f;
+                } else {
+                    frets[s] = -1;
+                }
+            }
+            (void)play_frets_chord(SRC_PLAYER, "mosaico-play", "", p.seq, p.calibrated,
+                                   p.fret > AG_MAX_FRET ? AG_MAX_FRET : p.fret,
+                                   raw_mask, frets, p.x_mm, DEFAULT_STAGGER_MS, 100u,
+                                   p.t_atom_ms, p.t_mosaico_ms, 0);
+        } else {
+            (void)play_guitar_strum(SRC_PLAYER, "mosaico-play", p.seq, p.calibrated,
+                                    p.fret, p.strings_mask, p.x_mm, p.t_atom_ms, p.t_mosaico_ms);
+        }
         return 0;
     }
 
