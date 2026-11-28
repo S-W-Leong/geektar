@@ -78,12 +78,25 @@ export interface TakeRecord {
   accuracy_pct?: number;
 }
 
+export interface ActiveToolCall {
+  id: string;
+  name: string;
+  label: string;
+  argSummary?: string;
+  startedAt: number;
+}
+
 export interface TranscriptItem {
   id: string;
-  role: 'user' | 'coach' | 'system';
+  role: 'user' | 'coach' | 'system' | 'tool';
   text: string;
   timestamp: number;
   streaming?: boolean;
+  toolName?: string;
+  toolLabel?: string;
+  argSummary?: string;
+  durationMs?: number;
+  ok?: boolean;
 }
 
 export interface McpToolSchema {

@@ -1312,6 +1312,151 @@ h3 {
   font-size: var(--text-hint);
 }
 
+/* ---- MCP Tool Call In-Progress Banner & Completed Inline Pill ---- */
+.tool-activity-stack {
+  display: grid;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--soft-line);
+  background: var(--surface-container-low);
+}
+
+.tool-banner {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--shape-md);
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--outline-variant) 65%, transparent);
+  padding: 10px 12px 13px;
+  display: grid;
+  gap: 4px;
+  animation: fadeIn var(--dur-effects) var(--ease-effects) both;
+}
+
+.tool-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tool-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: var(--text-small);
+  font-weight: 500;
+}
+
+.tool-banner-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--primary);
+  flex: none;
+  animation: breathe 1400ms ease-in-out infinite;
+}
+
+.tool-banner-name {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--on-secondary-container);
+  opacity: 0.82;
+  white-space: nowrap;
+}
+
+.tool-banner-arg {
+  font-size: var(--text-hint);
+  color: var(--on-secondary-container);
+  opacity: 0.85;
+  padding-left: 15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: color-mix(in srgb, var(--primary) 18%, transparent);
+  overflow: hidden;
+}
+
+.tool-progress-bar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 42%;
+  border-radius: var(--shape-full);
+  background: var(--primary);
+  animation: m3LinearSlide 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes m3LinearSlide {
+  0% {
+    left: -42%;
+  }
+  100% {
+    left: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tool-progress-bar {
+    animation: none;
+    left: 0;
+    width: 100%;
+    opacity: 0.55;
+  }
+}
+
+.turn.tool {
+  align-self: flex-start;
+  max-width: 100%;
+}
+
+.tool-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 28px;
+  padding: 3px 10px;
+  border-radius: var(--shape-full);
+  background: var(--surface-container);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--outline-variant) 75%, transparent);
+  color: var(--on-surface-variant);
+  font-size: 0.75rem;
+  line-height: 1.35;
+}
+
+.tool-pill-icon {
+  font-weight: 700;
+  color: var(--success);
+}
+
+.tool-pill.err .tool-pill-icon {
+  color: var(--error);
+}
+
+.tool-pill-name {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--on-surface);
+}
+
+.tool-pill-sep {
+  opacity: 0.55;
+}
+
 /* ---- Material 3 Dialog (28px corners on surface-container-high over scrim) ---- */
 .dialog-backdrop {
   position: fixed;

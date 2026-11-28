@@ -2,6 +2,16 @@ import type { CoachState } from '../lib/types';
 
 export type LiveConnectionMode = 'direct' | 'bridge';
 
+export interface ToolLifecycleEvent {
+  phase: 'start' | 'done';
+  id: string;
+  name: string;
+  args?: Record<string, unknown>;
+  durationMs?: number;
+  ok?: boolean;
+  error?: string;
+}
+
 export interface LiveClientOptions {
   mode: LiveConnectionMode;
   /** For bridge mode, base HTTP(S) URL such as http://127.0.0.1:8785 */
@@ -15,12 +25,15 @@ export interface LiveClientOptions {
   onError: (message: string) => void;
   /** Direct mode executes MCP tools in the client and returns JSON result to Gemini Live */
   onToolCall: (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  /** Unified tool lifecycle callback for both bridge and direct modes */
+  onToolEvent?: (event: ToolLifecycleEvent) => void;
   /** Bridge mode notifies UI when server runs a tool */
   onBridgeToolEvent?: (phase: 'start' | 'done', payload: Record<string, unknown>) => void;
 }
 
 const COACH_SYSTEM_INSTRUCTION = [
   'You are Geektar, a warm, concise guitar coach.',
+  'LANGUAGE RULE: Always speak and respond strictly in English only, regardless of accent, background noise, or phrasing. Never switch to any other language.',
   'Help a player listen to passages (Perfect chorus, Warmup, G to C Drill) and practice strumming chords on the Geektar air guitar or browser fretboard.',
   'Speak in short, plain sentences (one or two sentences per turn). Never mention JSON, MCP, APIs, endpoints, or technical IDs.',
   'Always give one concrete musical cue at a time.',
@@ -363,8 +376,42 @@ export class GeminiLiveCoachClient {
           }
         } else if (type === 'tool_start') {
           this.opts.onState('checking', 'Checking take');
+          const toolName = String(msg.name || '');
+          const toolId = String(msg.id || `${toolName}-${Date.now()}`);
+          const toolArgs =
+            msg.args && typeof msg.args === 'object' ? (msg.args as Record<string, unknown>) : {};
+          this.opts.onToolEvent?.({
+            phase: 'start',
+            id: toolId,
+            name: toolName,
+            args: toolArgs,
+          });
           this.opts.onBridgeToolEvent?.('start', msg);
         } else if (type === 'tool_done') {
+          const toolName = String(msg.name || '');
+          const toolId = String(msg.id || toolName);
+          const toolArgs =
+            msg.args && typeof msg.args === 'object' ? (msg.args as Record<string, unknown>) : {};
+          const resObj =
+            msg.result && typeof msg.result === 'object'
+              ? (msg.result as Record<string, unknown>)
+              : undefined;
+          const ok = resObj ? resObj.ok !== false && !resObj.error : true;
+          const durationMs =
+            typeof msg.ms === 'number'
+              ? msg.ms
+              : typeof msg.duration_ms === 'number'
+                ? msg.duration_ms
+                : undefined;
+          this.opts.onToolEvent?.({
+            phase: 'done',
+            id: toolId,
+            name: toolName,
+            args: toolArgs,
+            durationMs,
+            ok,
+            error: typeof resObj?.error === 'string' ? resObj.error : undefined,
+          });
           this.opts.onBridgeToolEvent?.('done', msg);
           if (!this.speaking) this.opts.onState('listening', 'Listening');
         }
@@ -573,15 +620,39 @@ export class GeminiLiveCoachClient {
         const name = call.name || '';
         const id = call.id || `${name}-${Date.now()}`;
         const args = call.args && typeof call.args === 'object' ? call.args : {};
+        const started = performance.now();
+        this.opts.onToolEvent?.({ phase: 'start', id, name, args });
         try {
           const result = await this.opts.onToolCall(name, args);
+          const durationMs = Math.round(performance.now() - started);
+          const ok = result.ok !== false && !result.error;
+          this.opts.onToolEvent?.({
+            phase: 'done',
+            id,
+            name,
+            args,
+            durationMs,
+            ok,
+            error: typeof result.error === 'string' ? result.error : undefined,
+          });
           return { id, name, response: { result } };
         } catch (err) {
+          const durationMs = Math.round(performance.now() - started);
+          const errMsg = err instanceof Error ? err.message : 'Tool execution failed';
+          this.opts.onToolEvent?.({
+            phase: 'done',
+            id,
+            name,
+            args,
+            durationMs,
+            ok: false,
+            error: errMsg,
+          });
           return {
             id,
             name,
             response: {
-              error: err instanceof Error ? err.message : 'Tool execution failed',
+              error: errMsg,
             },
           };
         }

@@ -30,6 +30,7 @@ import {
   type McpEndpointConfig,
 } from './lib/mcpClient';
 import type {
+  ActiveToolCall,
   CoachState,
   ConnectionPreset,
   HardwareNodeStatus,
@@ -42,7 +43,7 @@ import type {
   TakeRecord,
   TranscriptItem,
 } from './lib/types';
-import { GeminiLiveCoachClient } from './voice/geminiLiveClient';
+import { GeminiLiveCoachClient, type ToolLifecycleEvent } from './voice/geminiLiveClient';
 
 const STORAGE_THEME = 'geektar-theme';
 const STORAGE_PRESET = 'geektar-preset';
@@ -204,6 +205,72 @@ function evaluateTakeStrokes(
   };
 }
 
+function describeToolCall(
+  name: string,
+  args?: Record<string, unknown>,
+): { label: string; argSummary?: string } {
+  const a = args || {};
+  const parts: string[] = [];
+
+  if (typeof a.passage_id === 'string' && a.passage_id) {
+    const labelMap: Record<string, string> = {
+      chorus: 'Perfect · Chorus',
+      warmup: 'Warmup',
+      'test-g-to-c': 'G to C Drill',
+    };
+    parts.push(labelMap[a.passage_id] || a.passage_id);
+  }
+  if (Array.isArray(a.bar_range) && a.bar_range.length === 2) {
+    const [b1, b2] = a.bar_range;
+    parts.push(b1 === b2 ? `bar ${b1}` : `bars ${b1}–${b2}`);
+  }
+  if (Array.isArray(a.note_range) && a.note_range.length === 2) {
+    parts.push(`notes ${a.note_range[0]}–${a.note_range[1]}`);
+  }
+  if (typeof a.speed === 'number' && a.speed !== 1) {
+    parts.push(`${Math.round(a.speed * 100)}% speed`);
+  }
+  if (typeof a.chord === 'string' && a.chord) {
+    parts.push(a.chord);
+  }
+  if (Array.isArray(a.sequence) && a.sequence.length > 0) {
+    parts.push(a.sequence.slice(0, 6).join(' → '));
+  }
+  if (typeof a.take_id === 'string' && a.take_id) {
+    parts.push(a.take_id);
+  }
+  if (typeof a.source === 'string' && a.source) {
+    parts.push(a.source);
+  }
+
+  let label = 'Running guitar tool';
+  switch (name) {
+    case 'airguitar_play_example':
+      label = 'Playing example chord';
+      break;
+    case 'review_take':
+      label = 'Grading your take';
+      break;
+    case 'start_practice':
+      label = a.mode === 'listen' ? 'Playing passage demo' : 'Cueing passage';
+      break;
+    case 'airguitar_read_notes':
+      label = 'Reading played notes';
+      break;
+    case 'list_passages':
+      label = 'Checking passages';
+      break;
+    case 'get_live_state':
+      label = 'Checking guitar state';
+      break;
+  }
+
+  return {
+    label,
+    argSummary: parts.length ? parts.join(' · ') : undefined,
+  };
+}
+
 export function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>(getInitialTheme);
   const [preset, setPreset] = useState<ConnectionPreset>(getInitialPreset);
@@ -267,6 +334,7 @@ export function App() {
   const [coachMuted, setCoachMuted] = useState<boolean>(false);
   const [micLevel, setMicLevel] = useState<number>(0);
   const [speakerLevel, setSpeakerLevel] = useState<number>(0);
+  const [activeTools, setActiveTools] = useState<ActiveToolCall[]>([]);
   const [transcript, setTranscript] = useState<TranscriptItem[]>([]);
   const [coachError, setCoachError] = useState<string | null>(null);
 
@@ -1222,6 +1290,57 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [applySelectedChord, dialogOpen, handleStrum]);
 
+  const handleCoachToolEvent = useCallback((ev: ToolLifecycleEvent) => {
+    const meta = describeToolCall(ev.name, ev.args);
+    if (ev.phase === 'start') {
+      const entry: ActiveToolCall = {
+        id: ev.id,
+        name: ev.name,
+        label: meta.label,
+        argSummary: meta.argSummary,
+        startedAt: Date.now(),
+      };
+      setActiveTools((prev) => [...prev.filter((t) => t.id !== ev.id), entry]);
+      return;
+    }
+
+    // Keep the M3 progress banner visible for at least 260ms so even ultra-fast (<10ms) local MCP calls
+    // clearly show the in-progress -> completed transition.
+    setActiveTools((prev) => {
+      const match = prev.find((t) => t.id === ev.id || t.name === ev.name);
+      const elapsed = match ? Date.now() - match.startedAt : 260;
+      const delay = Math.max(0, 260 - elapsed);
+      if (delay > 0) {
+        window.setTimeout(() => {
+          setActiveTools((curr) => curr.filter((t) => t.id !== ev.id && t.id !== match?.id));
+        }, delay);
+        return prev;
+      }
+      return prev.filter((t) => t.id !== ev.id && t.id !== match?.id);
+    });
+
+    setTranscript((prev) => {
+      // Close any streaming text turn before inserting the completed tool pill
+      const closed = prev.map((item, idx) =>
+        idx === prev.length - 1 && item.streaming ? { ...item, streaming: false } : item,
+      );
+      return [
+        ...closed,
+        {
+          id: `tool-${ev.id}-${Date.now()}`,
+          role: 'tool' as const,
+          text: meta.label,
+          timestamp: Date.now(),
+          toolName: ev.name,
+          toolLabel: meta.label,
+          argSummary: meta.argSummary,
+          durationMs: ev.durationMs,
+          ok: ev.ok !== false,
+        },
+      ].slice(-50);
+    });
+  }, []);
+
   // Start/Stop Gemini Live Voice Coach
   const startVoiceCoach = useCallback(
     async (withMic = true) => {
@@ -1245,6 +1364,7 @@ export function App() {
           setCoachStatusLabel(label);
           if (state === 'idle') {
             setCoachActive(false);
+            setActiveTools([]);
             setMicLevel(0);
             setSpeakerLevel(0);
           }
@@ -1260,6 +1380,7 @@ export function App() {
           setCoachError(msg);
         },
         onToolCall: handleDirectCoachToolCall,
+        onToolEvent: handleCoachToolEvent,
         onBridgeToolEvent: (phase, payload) => {
           if (phase === 'done' && payload.name === 'review_take') {
             void handleReviewLatest();
@@ -1280,7 +1401,7 @@ export function App() {
         setCoachError(err instanceof Error ? err.message : 'Could not connect to voice coach.');
       }
     },
-    [appendTranscript, bridgeDetected, customUrl, handleDirectCoachToolCall, handleReviewLatest, hardwareConnected, preset],
+    [appendTranscript, bridgeDetected, customUrl, handleCoachToolEvent, handleDirectCoachToolCall, handleReviewLatest, hardwareConnected, preset],
   );
 
   const stopVoiceCoach = useCallback(() => {
@@ -1288,6 +1409,7 @@ export function App() {
     liveClientRef.current = null;
     setCoachActive(false);
     setCoachMuted(false);
+    setActiveTools([]);
     setCoachState('idle');
     setCoachStatusLabel('Ready');
     setMicLevel(0);
@@ -1551,6 +1673,7 @@ export function App() {
             muted={coachMuted}
             micLevel={micLevel}
             speakerLevel={speakerLevel}
+            activeTools={activeTools}
             transcript={transcript}
             errorMessage={coachError}
             onStartVoice={() => void startVoiceCoach(true)}

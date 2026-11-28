@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { CoachState, TranscriptItem } from '../lib/types';
+import type { ActiveToolCall, CoachState, TranscriptItem } from '../lib/types';
 import { MicIcon, MicOffIcon, SendIcon, StopIcon } from './Icons';
 
 interface VoiceCoachPanelProps {
@@ -9,6 +9,7 @@ interface VoiceCoachPanelProps {
   muted: boolean;
   micLevel: number;
   speakerLevel: number;
+  activeTools: ActiveToolCall[];
   transcript: TranscriptItem[];
   errorMessage: string | null;
   onStartVoice: () => void;
@@ -47,6 +48,7 @@ export function VoiceCoachPanel({
   muted,
   micLevel,
   speakerLevel,
+  activeTools,
   transcript,
   errorMessage,
   onStartVoice,
@@ -140,6 +142,28 @@ export function VoiceCoachPanel({
         )}
       </div>
 
+      {activeTools.length > 0 && (
+        <div className="tool-activity-stack" role="status" aria-live="polite">
+          {activeTools.map((tool) => (
+            <div key={tool.id} className="tool-banner">
+              <div className="tool-banner-row">
+                <span className="tool-banner-main">
+                  <span className="tool-banner-dot" aria-hidden="true" />
+                  <span>{tool.label}</span>
+                </span>
+                <span className="tool-banner-name">{tool.name}</span>
+              </div>
+              {tool.argSummary && (
+                <span className="tool-banner-arg">{tool.argSummary}</span>
+              )}
+              <div className="tool-progress-track" aria-hidden="true">
+                <div className="tool-progress-bar" />
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
       <div className="coach-transcript" ref={listRef}>
         {transcript.length === 0 ? (
           <div className="turn coach">
@@ -161,14 +185,41 @@ export function VoiceCoachPanel({
             </div>
           </div>
         ) : (
-          transcript.map((item) => (
-            <div key={item.id} className={`turn ${item.role}`}>
-              {item.role !== 'system' && (
-                <span className="turn-speaker">{item.role === 'user' ? 'You' : 'Coach'}</span>
-              )}
-              <div className="turn-bubble">{item.text}</div>
-            </div>
-          ))
+          transcript.map((item) => {
+            if (item.role === 'tool') {
+              const ok = item.ok !== false;
+              return (
+                <div key={item.id} className="turn tool">
+                  <div className={`tool-pill${ok ? '' : ' err'}`}>
+                    <span className="tool-pill-icon" aria-hidden="true">
+                      {ok ? '✓' : '!'}
+                    </span>
+                    <span className="tool-pill-name">{item.toolName || item.text}</span>
+                    {item.argSummary && (
+                      <>
+                        <span className="tool-pill-sep" aria-hidden="true">·</span>
+                        <span>{item.argSummary}</span>
+                      </>
+                    )}
+                    {typeof item.durationMs === 'number' && (
+                      <>
+                        <span className="tool-pill-sep" aria-hidden="true">·</span>
+                        <span className="tabular">{item.durationMs} ms</span>
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            }
+            return (
+              <div key={item.id} className={`turn ${item.role}`}>
+                {item.role !== 'system' && (
+                  <span className="turn-speaker">{item.role === 'user' ? 'You' : 'Coach'}</span>
+                )}
+                <div className="turn-bubble">{item.text}</div>
+              </div>
+            );
+          })
         )}
       </div>
 
