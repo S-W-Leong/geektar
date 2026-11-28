@@ -111,6 +111,8 @@ python3 scripts/airguitar_sse_bridge.py \
 
 ## Playing the Air Guitar
 
+When camera latency makes chords feel late, use the Cardputer-Adv to detect strokes and send them to the Mosaico over Wi-Fi. [Cardputer-Adv setup](docs/CARDPUTER_STRUM.md)
+
 1. **Amber pulsing LED on AtomS3 Lite (`waiting_ref`):** hold the ESP-Mosaico at your starting neck position.
 2. **First click on AtomS3 Lite:** locks Mosaico reference (`fret = 0`, `x = 0 mm`). LED flashes cyan then turns steady **green**; Mac plays an A4→E5 confirmation chime.
 3. **Slide & Fret:** slide ESP-Mosaico along its **device-local X axis** (gravity-compensated at any tilt/rotation) to select frets `0..20`, and touch up to 5 of the 6 string lines on the 480×480 AMOLED.

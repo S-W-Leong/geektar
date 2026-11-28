@@ -26,6 +26,13 @@ MANIFEST_IN := manifests/airguitar.yaml
 MANIFEST_OUT := build/airguitar.yaml
 JAM_MANIFEST_IN := manifests/jam-band.yaml
 JAM_MANIFEST_OUT := build/jam-band.yaml
+CARDPUTER_DIR := firmware/cardputer-adv
+CARDPUTER_TEST_SOURCES := $(CARDPUTER_DIR)/tests/test_strum.cpp \
+                         $(CARDPUTER_DIR)/src/strum_detector.cpp \
+                         $(CARDPUTER_DIR)/src/strum_packet.cpp
+CARDPUTER_TEST_HEADERS := $(CARDPUTER_DIR)/src/strum_detector.h \
+                         $(CARDPUTER_DIR)/src/strum_packet.h \
+                         pods/common/airguitar_proto.h
 
 all: strum neck synth manifest cam-strum jam-band
 
@@ -80,6 +87,13 @@ jam-manifest: $(JAM_MANIFEST_IN)
 
 jam-band: shaker keys drums jam-manifest
 
+test-cardputer-strum: build/test-cardputer-strum
+	./build/test-cardputer-strum
+
+build/test-cardputer-strum: $(CARDPUTER_TEST_SOURCES) $(CARDPUTER_TEST_HEADERS)
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -std=c++11 -Wall -Wextra -Werror $(CARDPUTER_TEST_SOURCES) -o $@
+
 clean:
 	$(MAKE) -C pods/strum clean OUT="$(BUILD_ABS)/airguitar-strum.wasm"
 	$(MAKE) -C pods/neck clean OUT="$(BUILD_ABS)/airguitar-neck.wasm"
@@ -90,4 +104,4 @@ clean:
 	@if [ -f pods/drums/Makefile ]; then $(MAKE) -C pods/drums clean OUT="$(BUILD_ABS)/geektar-drums.wasm"; fi
 	rm -rf build
 
-.PHONY: all check-kube32 strum neck synth cam-strum shaker keys drums manifest jam-manifest jam-band clean
+.PHONY: all check-kube32 strum neck synth cam-strum shaker keys drums manifest jam-manifest jam-band test-cardputer-strum clean
