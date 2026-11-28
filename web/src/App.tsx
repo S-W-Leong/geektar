@@ -72,7 +72,27 @@ function getInitialTheme(): 'light' | 'dark' {
   return 'light';
 }
 
+function getQueryBridgeUrl(): string {
+  try {
+    const param = new URLSearchParams(window.location.search).get('bridge');
+    return param ? param.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+function isServedFromLocalBridge(): boolean {
+  try {
+    const { hostname, port } = window.location;
+    return (hostname === '127.0.0.1' || hostname === 'localhost') && port === '8785';
+  } catch {
+    return false;
+  }
+}
+
 function getInitialPreset(): ConnectionPreset {
+  if (getQueryBridgeUrl()) return 'custom';
+  if (isServedFromLocalBridge()) return 'local';
   try {
     const saved = localStorage.getItem(STORAGE_PRESET);
     if (saved === 'vercel' || saved === 'local' || saved === 'custom') return saved;
@@ -83,6 +103,8 @@ function getInitialPreset(): ConnectionPreset {
 }
 
 function getInitialCustomUrl(): string {
+  const fromQuery = getQueryBridgeUrl();
+  if (fromQuery) return fromQuery;
   try {
     return localStorage.getItem(STORAGE_CUSTOM_URL) || '';
   } catch {
@@ -199,6 +221,7 @@ export function App() {
   const [isPlayingDemo, setIsPlayingDemo] = useState<boolean>(false);
 
   const [hardwareConnected, setHardwareConnected] = useState<boolean>(false);
+  const [bridgeDetected, setBridgeDetected] = useState<boolean>(isServedFromLocalBridge);
   const [liveState, setLiveState] = useState<LiveFretboardState | null>(null);
   const [nodes, setNodes] = useState<HardwareNodeStatus[]>([
     {
@@ -896,6 +919,11 @@ export function App() {
     const cfg = endpointConfigRef.current;
     try {
       const health = await mcpClient.checkHealth(cfg).catch(() => null);
+      const isBridge = health?.mode === 'local-bridge';
+      setBridgeDetected(isBridge);
+      if (isBridge && cfg.preset === 'vercel') {
+        setPreset('local');
+      }
       const isHw = Boolean(health?.hardwareConnected);
       setHardwareConnected(isHw);
 
@@ -1137,10 +1165,16 @@ export function App() {
       if (liveClientRef.current?.isActive()) return;
       setCoachError(null);
 
-      const useBridge = preset === 'local' || (preset === 'custom' && hardwareConnected);
+      const useBridge =
+        preset === 'local' ||
+        bridgeDetected ||
+        (preset === 'custom' && (hardwareConnected || Boolean(customUrl.trim())));
+      const bridgeBase =
+        resolveBaseUrl(endpointConfigRef.current) ||
+        (isServedFromLocalBridge() ? window.location.origin : 'http://127.0.0.1:8785');
       const client = new GeminiLiveCoachClient({
         mode: useBridge ? 'bridge' : 'direct',
-        bridgeBaseUrl: useBridge ? resolveBaseUrl(endpointConfigRef.current) : undefined,
+        bridgeBaseUrl: useBridge ? bridgeBase : undefined,
         tokenEndpoint: '/api/live-token',
         voiceName: 'Aoede',
         onState: (state, label) => {
@@ -1183,7 +1217,7 @@ export function App() {
         setCoachError(err instanceof Error ? err.message : 'Could not connect to voice coach.');
       }
     },
-    [appendTranscript, handleDirectCoachToolCall, handleReviewLatest, hardwareConnected, preset],
+    [appendTranscript, bridgeDetected, customUrl, handleDirectCoachToolCall, handleReviewLatest, hardwareConnected, preset],
   );
 
   const stopVoiceCoach = useCallback(() => {

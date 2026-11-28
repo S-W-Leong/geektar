@@ -21,8 +21,22 @@ function normalizeBaseUrl(raw: string): string {
   return raw.trim().replace(/\/+$/, '');
 }
 
+function localBridgeOrigin(): string {
+  try {
+    if (
+      (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost') &&
+      window.location.port === '8785'
+    ) {
+      return window.location.origin;
+    }
+  } catch {
+    // ignore
+  }
+  return 'http://127.0.0.1:8785';
+}
+
 export function resolveBaseUrl(config: McpEndpointConfig): string {
-  if (config.preset === 'local') return 'http://127.0.0.1:8785';
+  if (config.preset === 'local') return localBridgeOrigin();
   if (config.preset === 'custom' && config.customUrl.trim()) {
     return normalizeBaseUrl(config.customUrl).replace(/\/mcp$/, '');
   }
@@ -35,9 +49,10 @@ export function resolveMcpTarget(config: McpEndpointConfig): {
   displayUrl: string;
 } {
   if (config.preset === 'local') {
+    const base = localBridgeOrigin();
     return {
-      fetchUrl: 'http://127.0.0.1:8785/mcp',
-      displayUrl: 'http://127.0.0.1:8785/mcp',
+      fetchUrl: `${base}/mcp`,
+      displayUrl: `${base}/mcp`,
     };
   }
   if (config.preset === 'custom' && config.customUrl.trim()) {

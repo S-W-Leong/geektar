@@ -144,6 +144,12 @@ export function HardwareDialog({
               </button>
             </div>
 
+            {preset === 'local' && (
+              <p className="fretboard-sub">
+                Over HTTPS in Chrome, allow the Local Network Access prompt for 127.0.0.1, or paste an ngrok / Cloudflare tunnel URL in Custom URL.
+              </p>
+            )}
+
             {preset === 'custom' && (
               <div className="field-group">
                 <label htmlFor="custom-mcp-url">Bridge or tunnel URL</label>
